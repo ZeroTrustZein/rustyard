@@ -763,7 +763,8 @@ fn cached(paths: &Paths, url: &str) -> Option<Index> {
     Index::parse(&std::fs::read(cache_file(paths, url)).ok()?).ok()
 }
 
-/// Whether `url` is [`DEFAULT_URL`] or [`LEGACY_URL`], however it is written.
+/// Whether `url` is [`DEFAULT_URL`] or [`LEGACY_URL`], in any letter case and
+/// with any query.
 fn is_official(url: &str) -> bool {
     let plain = url.trim().split(['?', '#']).next().unwrap_or_default();
     [DEFAULT_URL, LEGACY_URL].iter().any(|u| u.eq_ignore_ascii_case(plain))
@@ -836,7 +837,9 @@ fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<Sync
     let held = if is_official(url) {
         Some(current.generated_at.clone())
     } else {
-        cached(paths, url).map(|i| i.generated_at)
+        cached(paths, url)
+            .map(|i| i.generated_at)
+            .or_else(|| Synced::read(paths, url).map(|s| s.generated_at))
     };
     let synced =
         Synced::read(paths, url).filter(|s| held.as_ref() == Some(&current.generated_at) && s.is_covered_by(current));
@@ -1347,6 +1350,8 @@ mod tests {
 
         std::fs::write(cache_file(&paths, OWN), "damaged").unwrap();
         assert_eq!(load(&paths, OWN), snapshot);
+        let older = dated("2000-01-01T00:00:00Z");
+        assert!(rejected_as_older(sync_offline(&paths, OWN, &older, "old").0));
         let (outcome, sent) = sync_offline(&paths, OWN, &own, "own");
         assert!(accepted(outcome, &own));
         assert_eq!(sent, None);
