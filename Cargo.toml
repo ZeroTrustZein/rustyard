@@ -14,10 +14,9 @@ rust-version = "1.89"
 rustyard-core = { path = "crates/core" }
 
 # Release builds are tuned for size and startup, not peak throughput:
-# "z" everywhere except the crates that hash, decompress and decode,
-# which run at full speed. Measured against "s" for everything: 0.9 MB
-# smaller, SHA-256 and logo decoding faster, search and index parsing
-# about 0.4 and 1.5 ms slower (docs/PERFORMANCE.md).
+# "z" everywhere except the crates that hash, decompress and decode, and
+# rustyard-core, which searches and reads the index. Those run at full speed
+# (docs/PERFORMANCE.md).
 [profile.release]
 opt-level = "z"
 lto = true
@@ -36,6 +35,15 @@ png = { opt-level = 3 }
 fdeflate = { opt-level = 3 }
 zune-jpeg = { opt-level = 3 }
 serde_json = { opt-level = 3 }
+rustyard-core = { opt-level = 3 }
+
+# The website's WebAssembly, which every visitor downloads: rustyard-core at
+# "z" makes the front page's file 17% smaller gzipped (docs/PERFORMANCE.md).
+[profile.site]
+inherits = "release"
+
+[profile.site.package]
+rustyard-core = { opt-level = "z" }
 
 # Debug builds keep file and line numbers for our own code, which is what
 # backtraces need, and no debug info for dependencies. Full debug info made a
