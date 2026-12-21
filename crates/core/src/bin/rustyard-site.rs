@@ -17,7 +17,7 @@ use rustyard_core::pkgmgr::Manager;
 use rustyard_core::platform::{Arch, Os, Platform};
 use rustyard_core::receipts::Verification;
 use rustyard_core::registry::{App, FEATURED, Incumbent, Index};
-use rustyard_core::{self_update, version};
+use rustyard_core::{parallel, self_update, version};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -761,40 +761,23 @@ struct Picture {
 /// out of the map.
 fn local_pictures(urls: &[String], out: &Path, folder: &str) -> BTreeMap<String, Picture> {
     let dir = out.join(folder);
-    let mut pictures = BTreeMap::new();
     if urls.is_empty() || std::fs::create_dir_all(&dir).is_err() {
-        return pictures;
+        return BTreeMap::new();
     }
-    for chunk in urls.chunks(8) {
-        std::thread::scope(|s| {
-            let jobs: Vec<_> = chunk
-                .iter()
-                .map(|url| {
-                    let dir = &dir;
-                    s.spawn(move || {
-                        let bytes = rustyard_core::net::get_bytes(url, ICON_MAX_DOWNLOAD)
-                            .map_err(|e| eprintln!("picture {url}: {e}"))
-                            .ok()?;
-                        let Some(png) = shrink_icon(&bytes, ICON_SIZE) else {
-                            eprintln!("picture {url}: not a PNG or JPEG image this can read");
-                            return None;
-                        };
-                        let name = format!("{}.png", rustyard_core::net::hex(&Sha256::digest(&png)[..8]));
-                        std::fs::write(dir.join(&name), &png).ok()?;
-                        Some((
-                            url.clone(),
-                            Picture {
-                                path: format!("/{folder}/{name}"),
-                                png,
-                            },
-                        ))
-                    })
-                })
-                .collect();
-            pictures.extend(jobs.into_iter().filter_map(|j| j.join().ok().flatten()));
-        });
-    }
-    pictures
+    let pictures = parallel::map(urls, 8, |url| {
+        let bytes = rustyard_core::net::get_bytes(url, ICON_MAX_DOWNLOAD)
+            .map_err(|e| eprintln!("picture {url}: {e}"))
+            .ok()?;
+        let Some(png) = shrink_icon(&bytes, ICON_SIZE) else {
+            eprintln!("picture {url}: not a PNG or JPEG image this can read");
+            return None;
+        };
+        let name = format!("{}.png", rustyard_core::net::hex(&Sha256::digest(&png)[..8]));
+        std::fs::write(dir.join(&name), &png).ok()?;
+        let path = format!("/{folder}/{name}");
+        Some((url.clone(), Picture { path, png }))
+    });
+    pictures.into_iter().filter_map(|p| p.ok().flatten()).collect()
 }
 
 /// Text for HTML, including attribute values. Descriptions come from other

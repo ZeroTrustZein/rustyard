@@ -77,7 +77,7 @@ use rustyard_core::platform::{Os, Platform};
 use rustyard_core::policy::{Policy, established, large, now_secs, rfc3339};
 use rustyard_core::registry::{self, App, Incumbent, Index, Meta, RustShare, SCHEMA, normalize};
 use rustyard_core::virustotal;
-use rustyard_core::{compat, funding, github, net, self_update, suggest, version};
+use rustyard_core::{compat, funding, github, net, parallel, self_update, suggest, version};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -2169,25 +2169,11 @@ fn resolve(manifests: Vec<Manifest>, policy: &Policy) -> Result<Vec<Resolved>, V
 
 /// Like [`resolve`], with each application that failed apart: its id and why.
 fn resolve_each(manifests: Vec<Manifest>, policy: &Policy) -> (Vec<Resolved>, Vec<(String, String)>) {
-    let mut results: Vec<(String, Result<Option<Resolved>, String>)> = Vec::new();
-    for chunk in manifests.chunks(8) {
-        let batch: Vec<_> = std::thread::scope(|s| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .cloned()
-                .map(|m| (m.id.clone(), s.spawn(move || enrich(m, policy))))
-                .collect();
-            handles
-                .into_iter()
-                .map(|(id, h)| (id, h.join().unwrap_or_else(|_| Err("worker panicked".into()))))
-                .collect()
-        });
-        results.extend(batch);
-    }
+    let results = parallel::map(&manifests, 8, |m| enrich(m.clone(), policy));
     let mut resolved = Vec::new();
     let mut failed = Vec::new();
-    for (id, r) in results {
-        match r {
+    for (Manifest { id, .. }, r) in manifests.into_iter().zip(results) {
+        match r.unwrap_or_else(|_| Err("worker panicked".into())) {
             Ok(Some(r)) => {
                 let app = &r.app;
                 println!(
