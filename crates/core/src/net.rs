@@ -74,7 +74,17 @@ const MAX_IF_CHANGED: u64 = 64 * 1024 * 1024;
 #[cfg(feature = "net")]
 pub fn get_text(url: &str) -> Result<String> {
     check_https(url)?;
-    let bytes = get_with(client()?, url, Duration::from_secs(60), MAX_TEXT)?;
+    text(get_with(client()?, url, Duration::from_secs(60), MAX_TEXT)?)
+}
+
+/// The whole body as text, or an error if it is too large.
+#[cfg(feature = "net")]
+pub(crate) fn read_text(resp: Response, url: &str) -> Result<String> {
+    text(read_body(resp, url, MAX_TEXT)?)
+}
+
+#[cfg(feature = "net")]
+fn text(bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| Error::new("stream did not contain valid UTF-8"))
 }
 

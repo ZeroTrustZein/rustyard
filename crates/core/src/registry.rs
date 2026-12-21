@@ -30,7 +30,7 @@ pub const LEGACY_URL: &str = "https://github.com/rustyardorg/rustyard/releases/d
 /// The largest index accepted, after decompression.
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
 
-/// Snapshot of `registry/index.json` at build time, deflated by `build.rs`:
+/// Snapshot of the index at build time, chosen and deflated by `build.rs`:
 /// it would otherwise be over half a megabyte of the binary.
 const BUNDLED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.json.deflate"));
 
@@ -38,7 +38,8 @@ const BUNDLED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.json.defl
 /// download is chosen without inflating the snapshot.
 const BUNDLED_GENERATED_AT: &str = include_str!(concat!(env!("OUT_DIR"), "/generated_at"));
 
-/// The snapshot of `registry/index.json` compiled into the binary.
+/// The snapshot compiled into the binary: the newest published index in a
+/// release, `registry/index.json` in any other build.
 pub fn bundled() -> String {
     use std::io::Read;
     let mut json = String::new();
@@ -739,7 +740,8 @@ impl Index {
 }
 
 /// Load the newest index available locally: the cached download, or the
-/// snapshot compiled into the binary.
+/// snapshot compiled into the binary. A download from another registry than
+/// [`DEFAULT_URL`] is used whatever its date.
 ///
 /// Full parsing and validation is most of the start-up time, so the
 /// snapshot is only inflated and parsed when it is the one used: the cache,
@@ -748,8 +750,10 @@ pub fn load(paths: &Paths) -> Index {
     let cached = std::fs::read(cache_file(paths))
         .ok()
         .and_then(|b| Index::parse(&b).ok());
+    let of_another_registry =
+        |c: &Index| Synced::read(paths).is_some_and(|s| s.source != DEFAULT_URL && s.generated_at == c.generated_at);
     match cached {
-        Some(c) if c.generated_at.as_str() >= BUNDLED_GENERATED_AT => c,
+        Some(c) if c.generated_at.as_str() >= BUNDLED_GENERATED_AT || of_another_registry(&c) => c,
         _ => Index::parse(bundled().as_bytes()).expect("bundled registry index is valid"),
     }
 }
@@ -764,33 +768,56 @@ fn synced_file(paths: &Paths) -> std::path::PathBuf {
     paths.cache.join("index.synced")
 }
 
-/// The ETag of the last index downloaded and that index's `generated_at`.
+/// The last index downloaded: where from, its `generated_at`, and its ETag,
+/// empty if the server sent none.
 struct Synced {
     etag: String,
+    source: String,
     generated_at: String,
 }
 
 impl Synced {
     fn read(paths: &Paths) -> Option<Synced> {
         let text = std::fs::read_to_string(synced_file(paths)).ok()?;
-        let (etag, generated_at) = text.split_once('\n')?;
+        let mut lines = text.split('\n');
         Some(Synced {
-            etag: etag.into(),
-            generated_at: generated_at.into(),
+            etag: lines.next()?.into(),
+            source: lines.next()?.into(),
+            generated_at: lines.next()?.into(),
         })
     }
 
     fn write(&self, paths: &Paths) -> Result<()> {
-        let text = format!("{}\n{}", self.etag, self.generated_at);
+        let text = format!("{}\n{}\n{}", self.etag, self.source, self.generated_at);
         receipts::write_atomic(&synced_file(paths), text.as_bytes())
     }
 
-    /// Whether a server that still has this index has nothing newer than
-    /// `current`. It may: a damaged cache leaves the snapshot in use, and
-    /// another Rustyard may have synced since this one started.
-    fn is_covered_by(&self, current: &Index) -> bool {
-        self.generated_at <= current.generated_at
+    /// The ETag to send to `url`: only when a server that still has this
+    /// index has nothing newer than `current`. It may: a damaged cache leaves
+    /// the snapshot in use, and another Rustyard may have synced since this
+    /// one started. The snapshot's date says nothing about another registry,
+    /// so there `current` must be this very index.
+    fn etag_for(&self, url: &str, current: &Index) -> Option<&str> {
+        let covered = if url == DEFAULT_URL {
+            self.generated_at <= current.generated_at
+        } else {
+            self.generated_at == current.generated_at
+        };
+        (self.source == url && covered && !self.etag.is_empty()).then_some(&self.etag)
     }
+}
+
+/// The oldest `generated_at` accepted from `url`. Dates are compared only
+/// within one registry: the snapshot is of [`DEFAULT_URL`], and usually newer
+/// than an index someone publishes for themselves.
+fn oldest_accepted(synced: Option<&Synced>, url: &str, current: &Index) -> String {
+    let snapshot = if url == DEFAULT_URL { BUNDLED_GENERATED_AT } else { "" };
+    let last = match synced {
+        Some(s) if s.source == url => &s.generated_at,
+        None if url == DEFAULT_URL => &current.generated_at,
+        _ => "",
+    };
+    last.max(snapshot).to_owned()
 }
 
 pub enum SyncOutcome {
@@ -799,7 +826,7 @@ pub enum SyncOutcome {
 }
 
 /// Download the index if it changed. Refuses indexes that fail validation
-/// or that are older than the one already in use (rollback protection).
+/// or that are older than the last one from `url` (rollback protection).
 pub fn sync(paths: &Paths, url: &str, current: &Index) -> Result<SyncOutcome> {
     sync_with(paths, url, current, &|url, etag| net::get_if_changed(url, etag))
 }
@@ -807,8 +834,8 @@ pub fn sync(paths: &Paths, url: &str, current: &Index) -> Result<SyncOutcome> {
 type Get<'a> = &'a dyn Fn(&str, Option<&str>) -> Result<net::Fetched>;
 
 fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<SyncOutcome> {
-    let synced = Synced::read(paths).filter(|s| s.is_covered_by(current));
-    let etag = synced.as_ref().map(|s| s.etag.as_str());
+    let synced = Synced::read(paths);
+    let etag = synced.as_ref().and_then(|s| s.etag_for(url, current));
     let mut fetched = get(url, etag)?;
     // A registry release from before index.json.gz was published, or a
     // mirror that has only the uncompressed file. The ETag then belongs to
@@ -822,14 +849,16 @@ fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<Sync
         net::Fetched::Body { bytes, etag } => {
             let bytes = gunzip(&bytes, MAX_INDEX).map_err(|e| Error::new(format!("registry rejected: {e}")))?;
             let index = Index::parse(&bytes).map_err(|e| Error::new(format!("registry rejected: {e}")))?;
-            if index.generated_at < current.generated_at {
+            if index.generated_at < oldest_accepted(synced.as_ref(), url, current) {
                 bail!("registry rejected: it is older than the registry already in use");
             }
             receipts::write_atomic(&cache_file(paths), &bytes)?;
-            if let Some(etag) = etag {
-                let generated_at = index.generated_at.clone();
-                Synced { etag, generated_at }.write(paths)?;
+            Synced {
+                etag: etag.unwrap_or_default(),
+                source: url.to_owned(),
+                generated_at: index.generated_at.clone(),
             }
+            .write(paths)?;
             if index.generated_at == current.generated_at && index == *current {
                 return Ok(SyncOutcome::Unchanged);
             }
@@ -1254,11 +1283,66 @@ mod tests {
         (index, json)
     }
 
-    fn sync_from(paths: &Paths, url: &str, current: &Index) -> Result<SyncOutcome> {
+    /// Syncs [`DEFAULT_URL`], served by the test server at `served`.
+    fn sync_from(paths: &Paths, served: &str, current: &Index) -> Result<SyncOutcome> {
         let client = net::tests::test_client();
-        sync_with(paths, url, current, &|url, etag| {
+        sync_with(paths, DEFAULT_URL, current, &|url, etag| {
+            let url = if url == DEFAULT_URL {
+                served
+            } else {
+                served.trim_end_matches(".gz")
+            };
             net::get_if_changed_with(&client, url, etag)
         })
+    }
+
+    const OWN: &str = "https://example.org/index.json";
+
+    fn sync_offline(paths: &Paths, url: &str, index: &Index, etag: &str) -> (Result<SyncOutcome>, Option<String>) {
+        let sent = std::cell::RefCell::new(None);
+        let outcome = sync_with(paths, url, &load(paths), &|_, tag| {
+            *sent.borrow_mut() = tag.map(str::to_owned);
+            Ok(net::Fetched::Body {
+                bytes: serde_json::to_vec(index).unwrap(),
+                etag: Some(etag.into()),
+            })
+        });
+        (outcome, sent.into_inner())
+    }
+
+    #[test]
+    fn another_registry_is_used_though_its_index_is_older_than_the_snapshot() {
+        let dir = crate::archive::tests::temp_dir("registry-own");
+        let paths = Paths::under(dir.clone());
+        let snapshot = Index::parse(bundled().as_bytes()).unwrap();
+        let mut own = snapshot.clone();
+        own.apps.truncate(1);
+        own.generated_at = "2000-01-02T00:00:00Z".into();
+        let mut rolled_back = own.clone();
+        rolled_back.generated_at = "2000-01-01T00:00:00Z".into();
+
+        let (outcome, sent) = sync_offline(&paths, OWN, &own, "own");
+        assert!(matches!(outcome.unwrap(), SyncOutcome::Updated(ref i) if *i == own));
+        assert_eq!(sent, None);
+        assert_eq!(load(&paths), own);
+
+        let (outcome, sent) = sync_offline(&paths, OWN, &rolled_back, "old");
+        assert!(outcome.is_err_and(|e| e.to_string().contains("older")));
+        assert_eq!(sent.as_deref(), Some("own"));
+
+        std::fs::write(cache_file(&paths), "damaged").unwrap();
+        assert_eq!(load(&paths), snapshot);
+        let (outcome, sent) = sync_offline(&paths, OWN, &own, "own");
+        assert!(matches!(outcome.unwrap(), SyncOutcome::Updated(ref i) if *i == own));
+        assert_eq!(sent, None);
+
+        let (outcome, sent) = sync_offline(&paths, DEFAULT_URL, &rolled_back, "official");
+        assert!(outcome.is_err_and(|e| e.to_string().contains("older")));
+        assert_eq!(sent, None);
+        let (outcome, _) = sync_offline(&paths, DEFAULT_URL, &snapshot, "official");
+        assert!(matches!(outcome.unwrap(), SyncOutcome::Updated(ref i) if *i == snapshot));
+        assert_eq!(load(&paths), snapshot);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1344,7 +1428,7 @@ mod tests {
     #[test]
     fn an_etag_is_sent_only_for_an_index_not_newer_than_the_one_in_use() {
         let current = Index::parse(bundled().as_bytes()).unwrap();
-        let recorded = |generated_at: &str| format!("\"e1\"\n{generated_at}");
+        let recorded = |generated_at: &str| format!("\"e1\"\n{DEFAULT_URL}\n{generated_at}");
         for (record, sent) in [
             (recorded("2000-01-01T00:00:00Z"), true),
             (recorded(&current.generated_at), true),
