@@ -11,7 +11,7 @@
 //! only the workspace's other members (a server, a test tool) depend on is
 //! left out.
 
-use super::Resolved;
+use super::resolve::Resolved;
 use rustyard_core::pkgmgr::Manager;
 use rustyard_core::registry::{Advisory, App};
 use semver::{Version, VersionReq};

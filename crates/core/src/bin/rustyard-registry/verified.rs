@@ -4,7 +4,8 @@
 //! on the repository's default branch. Every release is checked again, so
 //! the badge follows the app rather than the day it was listed.
 
-use super::{Resolved, offered_files};
+use super::release_files::offered_files;
+use super::resolve::Resolved;
 use rustyard_core::github;
 use rustyard_core::manifest::Source;
 use rustyard_core::registry::App;

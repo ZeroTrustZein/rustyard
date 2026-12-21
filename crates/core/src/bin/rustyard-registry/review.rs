@@ -6,7 +6,8 @@
 //! result as a comment, so contributors never upload anything themselves.
 
 use super::audit::{AppReview, Check, FileRef, Outcome, Target, plain};
-use super::{enrich, linux_file, offered_files};
+use super::release_files::{linux_file, offered_files};
+use super::resolve::enrich;
 use rustyard_core::github;
 use rustyard_core::manifest::{Manifest, Source};
 use rustyard_core::net;
