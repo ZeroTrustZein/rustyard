@@ -721,8 +721,39 @@ fn cache_file(paths: &Paths) -> std::path::PathBuf {
     paths.cache.join("index.json")
 }
 
-fn etag_file(paths: &Paths) -> std::path::PathBuf {
-    paths.cache.join("index.etag")
+/// Not `index.etag`, which older versions keep with the ETag alone in it and
+/// send as it is.
+fn synced_file(paths: &Paths) -> std::path::PathBuf {
+    paths.cache.join("index.synced")
+}
+
+/// The ETag of the last index downloaded and that index's `generated_at`.
+struct Synced {
+    etag: String,
+    generated_at: String,
+}
+
+impl Synced {
+    fn read(paths: &Paths) -> Option<Synced> {
+        let text = std::fs::read_to_string(synced_file(paths)).ok()?;
+        let (etag, generated_at) = text.split_once('\n')?;
+        Some(Synced {
+            etag: etag.into(),
+            generated_at: generated_at.into(),
+        })
+    }
+
+    fn write(&self, paths: &Paths) -> Result<()> {
+        let text = format!("{}\n{}", self.etag, self.generated_at);
+        receipts::write_atomic(&synced_file(paths), text.as_bytes())
+    }
+
+    /// Whether a server that still has this index has nothing newer than
+    /// `current`. It may: a damaged cache leaves the snapshot in use, and
+    /// another Rustyard may have synced since this one started.
+    fn is_covered_by(&self, current: &Index) -> bool {
+        self.generated_at <= current.generated_at
+    }
 }
 
 pub enum SyncOutcome {
@@ -739,8 +770,8 @@ pub fn sync(paths: &Paths, url: &str, current: &Index) -> Result<SyncOutcome> {
 type Get<'a> = &'a dyn Fn(&str, Option<&str>) -> Result<net::Fetched>;
 
 fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<SyncOutcome> {
-    let etag = std::fs::read_to_string(etag_file(paths)).ok();
-    let etag = etag.as_deref().filter(|_| cache_file(paths).exists());
+    let synced = Synced::read(paths).filter(|s| s.is_covered_by(current));
+    let etag = synced.as_ref().map(|s| s.etag.as_str());
     let mut fetched = get(url, etag)?;
     // A registry release from before index.json.gz was published, or a
     // mirror that has only the uncompressed file. The ETag then belongs to
@@ -758,8 +789,9 @@ fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<Sync
                 bail!("registry rejected: it is older than the registry already in use");
             }
             receipts::write_atomic(&cache_file(paths), &bytes)?;
-            if let Some(tag) = etag {
-                receipts::write_atomic(&etag_file(paths), tag.as_bytes())?;
+            if let Some(etag) = etag {
+                let generated_at = index.generated_at.clone();
+                Synced { etag, generated_at }.write(paths)?;
             }
             if index.generated_at == current.generated_at && index == *current {
                 return Ok(SyncOutcome::Unchanged);
@@ -1215,6 +1247,56 @@ mod tests {
             assert!(r.contains("if-none-match: \"plain\"\r\n"), "{r}");
         }
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_cache_is_downloaded_again() {
+        for damaged in ["{\"generated_at\": \"2999", "", "not json"] {
+            let dir = crate::archive::tests::temp_dir("registry-damaged");
+            let paths = Paths::under(dir.clone());
+            let (index, json) = newer();
+            let (url, server) = net::tests::serve(vec![
+                respond("200 OK", "\"e1\"", json.clone()),
+                respond("200 OK", "\"e1\"", json),
+                respond("304 Not Modified", "\"e1\"", Vec::new()),
+            ]);
+            sync_from(&paths, &url, &load(&paths)).unwrap();
+            std::fs::write(cache_file(&paths), damaged).unwrap();
+            let outcome = sync_from(&paths, &url, &load(&paths)).unwrap();
+            assert!(
+                matches!(outcome, SyncOutcome::Updated(ref i) if *i == index),
+                "{damaged}"
+            );
+            assert_eq!(load(&paths), index);
+            let outcome = sync_from(&paths, &url, &index).unwrap();
+            assert!(matches!(outcome, SyncOutcome::Unchanged));
+            let requests = server.join().unwrap();
+            assert!(!requests[1].contains("if-none-match"), "{}", requests[1]);
+            assert!(requests[2].contains("if-none-match: \"e1\"\r\n"), "{}", requests[2]);
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn an_etag_is_sent_only_for_an_index_not_newer_than_the_one_in_use() {
+        let current = Index::parse(bundled().as_bytes()).unwrap();
+        let recorded = |generated_at: &str| format!("\"e1\"\n{generated_at}");
+        for (record, sent) in [
+            (recorded("2000-01-01T00:00:00Z"), true),
+            (recorded(&current.generated_at), true),
+            (recorded("2999-01-01T00:00:00Z"), false),
+            ("\"e1\"".into(), false),
+        ] {
+            let dir = crate::archive::tests::temp_dir("registry-synced");
+            let paths = Paths::under(dir.clone());
+            receipts::write_atomic(&synced_file(&paths), record.as_bytes()).unwrap();
+            let (url, server) = net::tests::serve(vec![respond("304 Not Modified", "\"e1\"", Vec::new())]);
+            let outcome = sync_from(&paths, &url, &current).unwrap();
+            assert!(matches!(outcome, SyncOutcome::Unchanged));
+            let requests = server.join().unwrap();
+            assert_eq!(requests[0].contains("if-none-match: \"e1\"\r\n"), sent, "{record}");
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 
     #[test]
