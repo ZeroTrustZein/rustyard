@@ -225,7 +225,7 @@ mod tests {
         let p = paths("failed");
         // Not https, so a fetch would fail at once; the marker must stop it
         // from being tried at all, and a fresh one is written by a failure.
-        let url = "http://example.invalid/logo.png";
+        let url = "ftp://example.invalid/logo.png";
         let marker = failed_marker(&cache_file(&p, url));
         assert!(load_one(&p, url).is_none());
         assert!(failed_recently(&marker), "a refused logo is remembered");

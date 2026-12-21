@@ -420,6 +420,14 @@ pub(crate) mod tests {
     const CUT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"a\"\r\n\r\n0123";
 
     #[test]
+    fn only_https_urls_are_fetched() {
+        for url in ["http://example.invalid/", "ftp://example.invalid/", "example.invalid"] {
+            assert!(check_https(url).is_err(), "{url}");
+        }
+        assert!(check_https("https://example.invalid/").is_ok());
+    }
+
+    #[test]
     fn resumes_after_a_dropped_connection() {
         let (url, server) = serve(vec![
             reply(CUT),
