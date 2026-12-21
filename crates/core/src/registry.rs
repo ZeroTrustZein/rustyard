@@ -11,6 +11,7 @@ use crate::platform::Os;
 use crate::policy::Block;
 use crate::{Error, Result, bail, funding, net, receipts, self_update};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub const SCHEMA: u32 = 1;
@@ -597,20 +598,56 @@ fn normalized(s: &str) -> impl Iterator<Item = char> {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase)
 }
 
+fn normalized_ascii(s: &str) -> impl Iterator<Item = u8> {
+    s.bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase())
+}
+
 /// Lowercase alphanumerics only: "VS Code" and "vscode" compare equal.
 pub fn normalize(s: &str) -> String {
-    normalized(s).collect()
+    if !s.is_ascii() {
+        return normalized(s).collect();
+    }
+    let mut out = String::with_capacity(s.len());
+    out.extend(normalized_ascii(s).map(char::from));
+    out
+}
+
+/// [`normalize`] without a copy of text that is normalized already, as most
+/// ids and words are.
+pub(crate) fn normal_form(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        s.into()
+    } else {
+        normalize(s).into()
+    }
+}
+
+/// Whether `s` normalizes to `n`. Builds no strings and stops at the first
+/// character that differs.
+pub(crate) fn normalizes_to(s: &str, n: &str) -> bool {
+    if s.is_ascii() {
+        normalized_ascii(s).eq(n.bytes())
+    } else {
+        normalized(s).eq(n.chars())
+    }
+}
+
+/// Whether `s` normalizes to something that starts with `n`, compared like
+/// [`normalizes_to`].
+pub(crate) fn normalizes_to_start(s: &str, n: &str) -> bool {
+    let mut chars = normalized(s);
+    n.chars().all(|c| chars.next() == Some(c))
 }
 
 impl Incumbent {
     pub fn matches(&self, name: &str) -> bool {
-        self.matches_normalized(&normalize(name))
+        self.matches_normalized(&normal_form(name))
     }
 
-    /// Search asks this tens of thousands of times, so it builds no strings
-    /// and stops at the first character that differs.
     pub(crate) fn matches_normalized(&self, n: &str) -> bool {
-        let same = |s: &str| normalized(s).eq(n.chars());
+        let same = |s: &str| normalizes_to(s, n);
         !n.is_empty() && (same(&self.id) || same(&self.name) || self.aliases.iter().any(|a| same(a)))
     }
 }
@@ -669,7 +706,7 @@ impl Index {
     }
 
     pub fn incumbent(&self, name: &str) -> Option<&Incumbent> {
-        let n = normalize(name);
+        let n = normal_form(name);
         self.incumbents.iter().find(|i| i.matches_normalized(&n))
     }
 
@@ -804,7 +841,7 @@ fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<Sync
 /// Decompress a gzipped index, at most `max` bytes of it. Told
 /// apart by gzip's magic number rather than the URL, so plain JSON (from
 /// [`LEGACY_URL`], a mirror, or a server that already decoded it) passes through.
-fn gunzip(bytes: &[u8], max: u64) -> Result<std::borrow::Cow<'_, [u8]>> {
+fn gunzip(bytes: &[u8], max: u64) -> Result<Cow<'_, [u8]>> {
     use std::io::Read;
     if !bytes.starts_with(&[0x1f, 0x8b]) {
         return Ok(bytes.into());
@@ -1021,6 +1058,33 @@ mod tests {
     fn normalize_names() {
         assert_eq!(normalize("VS Code"), "vscode");
         assert_eq!(normalize("Visual-Studio Code"), "visualstudiocode");
+    }
+
+    #[test]
+    fn every_way_to_compare_normalized_names_agrees() {
+        let names = [
+            "",
+            "-",
+            "grep",
+            "VS Code",
+            "7-Zip",
+            "Größe",
+            "İstanbul",
+            "ΣΑΣ",
+            "K8s",
+            "\u{212a}8s",
+            "日本語 IME",
+            "e\u{301}t",
+        ];
+        for s in names {
+            let slow: String = normalized(s).collect();
+            assert_eq!(normalize(s), slow);
+            assert_eq!(normal_form(s), slow);
+            for n in names.map(normalize) {
+                assert_eq!(normalizes_to(s, &n), slow == n, "{s} {n}");
+                assert_eq!(normalizes_to_start(s, &n), slow.starts_with(&n), "{s} {n}");
+            }
+        }
     }
 
     #[test]

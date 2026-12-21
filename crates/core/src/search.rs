@@ -7,10 +7,11 @@
 use crate::features::{Feature, Named, State, Vocabulary, state_of};
 use crate::manifest::{Kind, Relation};
 use crate::platform::Os;
-use crate::registry::{App, Incumbent, Index, normalize};
+use crate::registry::{App, Incumbent, Index, normal_form, normalize, normalizes_to, normalizes_to_start};
 use frizbee::{Config, Matcher};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit<'a> {
@@ -139,7 +140,7 @@ fn found<'a>(index: &'a Index, query: &str, q: &str, os: Option<Os>) -> (Vec<Hit
             .get(query)
             .map(|f| Term::new(f, &words_of(query).collect::<Vec<_>>())),
     };
-    let words: Vec<AppWords> = if several || one_term.is_some() {
+    let words: Vec<AppWords> = if several {
         index
             .apps
             .iter()
@@ -178,7 +179,7 @@ fn found<'a>(index: &'a Index, query: &str, q: &str, os: Option<Os>) -> (Vec<Hit
                 None => {
                     let base = by_one_word(app, &one_word);
                     match &one_term {
-                        Some(term) => (words[at].one_word_term(term, base), None),
+                        Some(term) => (AppWords::new(&incumbents, app, os).one_word_term(term, base), None),
                         None => (base, None),
                     }
                 }
@@ -208,14 +209,14 @@ pub(crate) fn words_of(query: &str) -> impl Iterator<Item = String> + '_ {
 
 /// Incumbents by every normalized name they go by. `Index::incumbent` scans
 /// the whole list; search asks once per app and alternative.
-struct Incumbents<'a>(HashMap<String, &'a Incumbent>);
+struct Incumbents<'a>(HashMap<Cow<'a, str>, &'a Incumbent>);
 
 impl<'a> Incumbents<'a> {
     fn new(index: &'a Index) -> Self {
-        let mut map = HashMap::new();
+        let mut map = HashMap::with_capacity(3 * index.incumbents.len());
         for inc in &index.incumbents {
             for name in [&inc.id, &inc.name].into_iter().chain(&inc.aliases) {
-                let n = normalize(name);
+                let n = normal_form(name);
                 if !n.is_empty() {
                     map.entry(n).or_insert(inc);
                 }
@@ -225,19 +226,16 @@ impl<'a> Incumbents<'a> {
     }
 
     fn get(&self, name: &str) -> Option<&'a Incumbent> {
-        self.get_normalized(&normalize(name))
+        self.get_normalized(&normal_form(name))
     }
 
     fn get_normalized(&self, name: &str) -> Option<&'a Incumbent> {
         self.0.get(name).copied()
     }
+}
 
-    fn name<'n>(&self, alt: &'n str) -> &'n str
-    where
-        'a: 'n,
-    {
-        self.get(alt).map_or(alt, |i| i.name.as_str())
-    }
+fn label<'a>(inc: Option<&'a Incumbent>, alt: &'a str) -> &'a str {
+    inc.map_or(alt, |i| i.name.as_str())
 }
 
 /// The query as one name: a program the app replaces, its maker, the app's
@@ -246,19 +244,19 @@ fn whole_query(incumbents: &Incumbents, app: &App, q: &str) -> (i64, Option<(Str
     let mut score = 0;
     let mut replaces = None;
     for alt in &app.manifest.alternatives_to {
-        let inc = incumbents.get(alt.name());
-        let alt_name = normalize(alt.name());
+        let alt_name = normal_form(alt.name());
+        let inc = incumbents.get_normalized(&alt_name);
         let exact = inc.is_some_and(|i| i.matches_normalized(q)) || alt_name == q;
         let prefix =
-            q.len() >= 3 && (alt_name.starts_with(q) || inc.is_some_and(|i| normalize(&i.name).starts_with(q)));
-        let maker = inc.and_then(|i| i.maker.as_deref()).map(normalize).unwrap_or_default();
+            || q.len() >= 3 && (alt_name.starts_with(q) || inc.is_some_and(|i| normalizes_to_start(&i.name, q)));
+        let maker = inc.and_then(|i| i.maker.as_deref());
         let base = if exact {
             1000
-        } else if !maker.is_empty() && maker == q {
+        } else if maker.is_some_and(|m| normalizes_to(m, q)) {
             750
-        } else if prefix {
+        } else if prefix() {
             600
-        } else if q.len() >= 3 && !maker.is_empty() && maker.starts_with(q) {
+        } else if q.len() >= 3 && maker.is_some_and(|m| normalizes_to_start(m, q)) {
             550
         } else {
             0
@@ -267,13 +265,13 @@ fn whole_query(incumbents: &Incumbents, app: &App, q: &str) -> (i64, Option<(Str
             let s = base + if alt.relation() == Relation::Direct { 50 } else { 0 };
             if s > score {
                 score = s;
-                replaces = Some((incumbents.name(alt.name()).to_string(), alt.relation()));
+                replaces = Some((label(inc, alt.name()), alt.relation()));
             }
         }
     }
-    let name = normalize(&app.manifest.name);
-    let id = normalize(app.id());
-    let is_binary = app.manifest.binaries.iter().any(|b| normalize(b) == q);
+    let name = normal_form(&app.manifest.name);
+    let id = normal_form(app.id());
+    let is_binary = app.manifest.binaries.iter().any(|b| normalizes_to(b, q));
     let name_score = if name == q || id == q || is_binary {
         900
     } else if name.starts_with(q) || id.starts_with(q) {
@@ -290,11 +288,10 @@ fn whole_query(incumbents: &Incumbents, app: &App, q: &str) -> (i64, Option<(Str
     let keyword_score = app
         .keywords()
         .iter()
-        .map(|k| normalize(k))
         .map(|k| {
-            if k == q {
+            if normalizes_to(k, q) {
                 650
-            } else if q.len() >= 3 && k.starts_with(q) {
+            } else if q.len() >= 3 && normalizes_to_start(k, q) {
                 450
             } else {
                 0
@@ -306,7 +303,7 @@ fn whole_query(incumbents: &Incumbents, app: &App, q: &str) -> (i64, Option<(Str
         score = keyword_score;
         replaces = None;
     }
-    (score, replaces)
+    (score, replaces.map(|(label, relation)| (label.to_string(), relation)))
 }
 
 /// One word that names nothing: its category, keywords and description.
@@ -314,19 +311,17 @@ fn by_one_word(app: &App, words: &[String]) -> i64 {
     let Some(w) = words.first() else {
         return 0;
     };
-    let desc = description_words(app);
-    let cat = app.manifest.category.as_deref().map(normalize).unwrap_or_default();
     let mut score = 0;
-    if app.keywords().iter().any(|k| normalize(k) == *w) {
+    if app.keywords().iter().any(|k| normalizes_to(k, w)) {
         score += 100;
     }
-    if cat == *w {
+    if app.manifest.category.as_deref().is_some_and(|c| normalizes_to(c, w)) {
         score += 150;
     }
     if special(app, w) {
         score += 150;
     }
-    if desc.contains(w) {
+    if raw_words(app.description()).any(|d| normalizes_to(d, w)) {
         score += 100;
     }
     score
@@ -336,42 +331,44 @@ fn by_one_word(app: &App, words: &[String]) -> i64 {
 /// matched against.
 struct AppWords<'a> {
     /// Words of the description and the name, in singular.
-    description: HashSet<String>,
-    category: String,
-    keywords: Vec<String>,
-    names: Vec<String>,
+    description: Vec<Cow<'a, str>>,
+    category: Cow<'a, str>,
+    keywords: Vec<Cow<'a, str>>,
+    names: Vec<Cow<'a, str>>,
     replaced: Vec<Replaced<'a>>,
     unofficial: bool,
     partial_rust: bool,
     /// What its claims say of each feature on the system searched for.
-    claims: HashMap<&'a str, State>,
+    claims: Vec<(&'a str, State)>,
 }
 
 impl<'a> AppWords<'a> {
     fn new(incumbents: &Incumbents<'a>, app: &'a App, os: Option<Os>) -> Self {
         let m = &app.manifest;
         AppWords {
-            description: description_words(app)
-                .into_iter()
-                .chain(m.name.split(|c: char| !c.is_alphanumeric()).map(normalize))
-                .filter(|w| !w.is_empty())
-                .map(|w| singular(&w).to_string())
+            description: raw_words(app.description())
+                .chain(raw_words(&m.name))
+                .map(|w| in_singular(normal_form(w)))
                 .collect(),
-            category: m.category.as_deref().map(normalize).unwrap_or_default(),
-            keywords: app.keywords().iter().map(|k| normalize(k)).collect(),
-            names: [normalize(&m.name), normalize(app.id())]
+            category: m.category.as_deref().map(normal_form).unwrap_or_default(),
+            keywords: app.keywords().iter().map(|k| normal_form(k)).collect(),
+            names: [normal_form(&m.name), normal_form(app.id())]
                 .into_iter()
-                .chain(m.binaries.iter().map(|b| normalize(b)))
+                .chain(m.binaries.iter().map(|b| normal_form(b)))
                 .filter(|n| !n.is_empty())
                 .collect(),
             replaced: m
                 .alternatives_to
                 .iter()
-                .map(|alt| Replaced {
-                    incumbent: incumbents.get(alt.name()),
-                    normalized: normalize(alt.name()),
-                    label: incumbents.name(alt.name()).to_string(),
-                    relation: alt.relation(),
+                .map(|alt| {
+                    let normalized = normal_form(alt.name());
+                    let incumbent = incumbents.get_normalized(&normalized);
+                    Replaced {
+                        incumbent,
+                        normalized,
+                        label: label(incumbent, alt.name()),
+                        relation: alt.relation(),
+                    }
                 })
                 .collect(),
             unofficial: app.unofficial().is_some(),
@@ -386,16 +383,20 @@ impl<'a> AppWords<'a> {
         }
     }
 
+    /// The last claim for a feature decides.
+    fn claim(&self, feature: &Feature) -> Option<State> {
+        let claimed = self.claims.iter().rev().find(|(id, _)| *id == feature.id);
+        claimed.map(|(_, state)| *state)
+    }
+
     fn has(&self, feature: &Feature) -> bool {
-        self.claims.get(feature.id.as_str()).is_some_and(|s| s.has())
+        self.claim(feature).is_some_and(State::has)
     }
 
     /// Whether the app is known not to have a feature: a "no", or only
     /// planned.
     fn lacks(&self, feature: &Feature) -> bool {
-        self.claims
-            .get(feature.id.as_str())
-            .is_some_and(|s| matches!(s, State::No | State::Planned))
+        matches!(self.claim(feature), Some(State::No | State::Planned))
     }
 
     /// How much of a feature named among other words the app matches. A
@@ -407,7 +408,7 @@ impl<'a> AppWords<'a> {
             weight: term.weight(),
             strength: each * term.width(),
         };
-        match self.claims.get(term.feature.id.as_str()) {
+        match self.claim(term.feature) {
             Some(State::Yes) => full(CLAIMED),
             Some(State::Partial | State::Plugin) => full(CLAIMED - 10),
             Some(State::Planned | State::No) => Matched::default(),
@@ -429,7 +430,7 @@ impl<'a> AppWords<'a> {
     /// The score of a one-word query that names a feature, from `base`, the
     /// app's score for the word itself.
     fn one_word_term(&self, term: &Term, base: i64) -> i64 {
-        match self.claims.get(term.feature.id.as_str()) {
+        match self.claim(term.feature) {
             Some(State::Yes) => base + 150,
             Some(State::Partial | State::Plugin) => base + 100,
             Some(State::Planned | State::No) if base > 0 => (base - AVOIDED).max(1),
@@ -442,9 +443,11 @@ impl<'a> AppWords<'a> {
     /// The word says something the app says about itself, not counting
     /// what it replaces.
     fn mentions(&self, w: &str) -> bool {
-        same_word(&self.category, w)
-            || self.keywords.iter().any(|k| same_word(k, w))
-            || self.description.contains(singular(w))
+        same_word(&self.category, w) || self.keywords.iter().any(|k| same_word(k, w)) || self.says(singular(w))
+    }
+
+    fn says(&self, w: &str) -> bool {
+        self.description.iter().any(|d| d == w)
     }
 
     fn replaces(&self, inc: &Incumbent) -> Option<Relation> {
@@ -474,7 +477,7 @@ impl<'a> AppWords<'a> {
             || ((w == "partial" || w == "partly") && self.partial_rust)
         {
             60
-        } else if self.description.contains(singular(w)) {
+        } else if self.says(singular(w)) {
             50
         } else if w.len() >= 3 && self.keywords.iter().any(|k| k.starts_with(w)) {
             40
@@ -487,8 +490,8 @@ impl<'a> AppWords<'a> {
 /// A program an app replaces, by the name its manifest uses.
 struct Replaced<'a> {
     incumbent: Option<&'a Incumbent>,
-    normalized: String,
-    label: String,
+    normalized: Cow<'a, str>,
+    label: &'a str,
     relation: Relation,
 }
 
@@ -573,6 +576,8 @@ struct Wanted<'a> {
     /// can still match them: "markdown editor" names Typora, and markdown
     /// editors that do not replace it still count.
     named: Vec<String>,
+    /// `needs`, then `named`.
+    words: Vec<String>,
     /// Features it names: "gpu rendering", "vi mode".
     terms: Vec<Term<'a>>,
     /// Features it asks to leave out: "without telemetry".
@@ -655,11 +660,13 @@ impl<'a> Wanted<'a> {
         if programs.is_empty() && needs.is_empty() && terms.is_empty() {
             needs = negated_words;
         }
+        let all_words = needs.iter().chain(&named).cloned().collect();
         let only_filler = !words.is_empty() && words.iter().all(|w| FILLER.contains(&w.as_str()));
         Wanted {
             programs,
             needs,
             named,
+            words: all_words,
             terms,
             avoid,
             only_filler,
@@ -705,14 +712,14 @@ impl<'a> Wanted<'a> {
             };
             return (800 + direct + words, Some((inc.name.clone(), relation)));
         }
-        let words: Vec<String> = self.needs.iter().chain(&self.named).cloned().collect();
-        let m = matches(app, &words, &self.terms);
+        let words = &self.words;
+        let m = matches(app, words, &self.terms);
         if m.weight == 0 {
             return (0, None);
         }
         let n = words.len() as i64 + self.terms.iter().map(Term::width).sum::<i64>();
         let all = weight(words.len(), &self.terms);
-        let named = app.replaced_by_word(&words);
+        let named = app.replaced_by_word(words);
         let direct = if named.is_some_and(|r| r.relation == Relation::Direct) {
             25
         } else {
@@ -720,7 +727,7 @@ impl<'a> Wanted<'a> {
         };
         (
             550 * m.weight / all + m.strength / n + direct,
-            named.map(|r| (r.label.clone(), r.relation)),
+            named.map(|r| (r.label.to_string(), r.relation)),
         )
     }
 }
@@ -777,12 +784,9 @@ fn names_a_program(inc: &Incumbent, w: &str, apps: &[AppWords]) -> bool {
     mentioning * 100 < 3 * apps.len() || mentioning <= 3 * replacing
 }
 
-fn description_words(app: &App) -> HashSet<String> {
-    app.description()
-        .split(|c: char| !c.is_alphanumeric())
-        .map(normalize)
-        .filter(|w| !w.is_empty())
-        .collect()
+/// The words of a text as written. Every one normalizes to something.
+fn raw_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
 }
 
 /// Words that find labels rather than text: "unofficial" clients and
@@ -796,6 +800,16 @@ fn special(app: &App, w: &str) -> bool {
 /// "news" is not "new", "string" is not "str".
 fn same_word(a: &str, b: &str) -> bool {
     !a.is_empty() && (a == b || singular(a) == singular(b))
+}
+
+fn in_singular(w: Cow<str>) -> Cow<str> {
+    match w {
+        Cow::Borrowed(w) => singular(w).into(),
+        Cow::Owned(mut w) => {
+            w.truncate(singular(&w).len());
+            w.into()
+        }
+    }
 }
 
 pub(crate) fn singular(w: &str) -> &str {
@@ -877,9 +891,13 @@ pub fn find<'a>(index: &'a Index, q: &Query) -> Found<'a> {
     let category = q.category.as_deref().map(normalize).filter(|c| !c.is_empty());
     let (hits, reading) = run(index, &q.text, q.os);
     for hit in hits {
-        let in_category = category
-            .as_ref()
-            .is_none_or(|c| hit.app.manifest.category.as_deref().map(normalize).as_ref() == Some(c));
+        let in_category = category.as_ref().is_none_or(|c| {
+            hit.app
+                .manifest
+                .category
+                .as_deref()
+                .is_some_and(|of| normalizes_to(of, c))
+        });
         if !in_category || !q.filter.allows(hit.app) {
             continue;
         }
@@ -1029,15 +1047,15 @@ fn misspelled<'a>(index: &'a Index, incumbents: &Incumbents, q: &str) -> Vec<Hit
                     let names = std::iter::once(alt.name())
                         .chain(inc.map(|i| i.name.as_str()))
                         .chain(inc.into_iter().flat_map(|i| i.aliases.iter().map(String::as_str)));
-                    (closest(&mut matcher, perfect, names), alt)
+                    (closest(&mut matcher, perfect, names), alt, inc)
                 })
-                .max_by_key(|(score, alt)| (*score, alt.relation() == Relation::Direct))
-                .filter(|(score, _)| *score > own);
+                .max_by_key(|(score, alt, _)| (*score, alt.relation() == Relation::Direct))
+                .filter(|(score, ..)| *score > own);
             match replaced {
-                Some((score, alt)) => Some(Hit {
+                Some((score, alt, inc)) => Some(Hit {
                     app,
                     score,
-                    replaces: Some((incumbents.name(alt.name()).to_string(), alt.relation())),
+                    replaces: Some((label(inc, alt.name()).to_string(), alt.relation())),
                 }),
                 None => (own > 0).then_some(Hit {
                     app,
@@ -1053,7 +1071,7 @@ fn misspelled<'a>(index: &'a Index, incumbents: &Incumbents, q: &str) -> Vec<Hit
 /// perfect match.
 fn closest<'n>(matcher: &mut Matcher, perfect: i64, names: impl Iterator<Item = &'n str>) -> i64 {
     names
-        .filter_map(|n| matcher.match_one(normalize(n), 0))
+        .filter_map(|n| matcher.match_one(normal_form(n).as_ref(), 0))
         .map(|m| i64::from(m.score))
         .filter(|&score| score * 10 >= perfect * 7)
         .max()
