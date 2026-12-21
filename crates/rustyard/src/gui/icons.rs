@@ -236,6 +236,15 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_connection_is_not_remembered_as_a_failure() {
+        let p = paths("offline");
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+        let url = format!("https://{}/logo.png", unused.unwrap());
+        assert!(load_one(&p, &url).is_none());
+        assert!(!failed_marker(&cache_file(&p, &url)).exists());
+    }
+
+    #[test]
     fn a_cached_logo_loads_without_the_network() {
         let p = paths("cached");
         let url = "https://example.invalid/logo.png";
