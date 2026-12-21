@@ -989,7 +989,7 @@ impl Rustyard {
         std::thread::spawn(move || {
             managers.managers();
         });
-        let index = Arc::new(registry::load(&paths));
+        let index = Arc::new(registry::load(&paths, &config.registry_url));
         let receipts = receipts::load_all(&paths);
         let pending = install::updates(&index, &receipts);
         let own = cfg!(windows).then(|| start_menu::own_state(&paths));

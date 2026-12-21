@@ -9,6 +9,7 @@
 //! line in the user's shell profile that loads it. With nothing replaced,
 //! both are gone again.
 
+use crate::config::Config;
 use crate::manifest::Relation;
 use crate::paths::Paths;
 use crate::pkgmgr::which;
@@ -472,7 +473,10 @@ fn gone(paths: &Paths, r: &Receipt) -> Vec<Takeover> {
     // its names, so they also go by the program they open.
     let mut programs: Vec<String> = r.executables.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     if let Method::Package { .. } = r.method {
-        programs.push(package_command(r, registry::load(paths).app(&r.id)));
+        programs.push(package_command(
+            r,
+            registry::load(paths, &Config::load(paths).registry_url).app(&r.id),
+        ));
     }
     let mut gone = r.replaces.clone();
     gone.extend(programs.into_iter().map(|program| Takeover {
