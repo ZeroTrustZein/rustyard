@@ -7,6 +7,38 @@ use rustyard_core::registry::Index;
 /// The index is under 1 MB; anything far larger is not the registry.
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 
+const REFRESH_MS: f64 = 10.0 * 60.0 * 1000.0;
+/// After a failed first fetch, wait this long before trying again.
+const RETRY_MS: f64 = 60.0 * 1000.0;
+pub const FETCH_TIMEOUT_MS: u64 = 10_000;
+const ABANDONED_MS: f64 = 1.5 * FETCH_TIMEOUT_MS as f64;
+
+#[derive(Debug, Default)]
+pub struct Refresh {
+    checked_ms: Option<f64>,
+    started_ms: Option<f64>,
+}
+
+impl Refresh {
+    pub fn start_if_due(&mut self, have_copy: bool, now: f64) -> bool {
+        let past = |since: Option<f64>, wait: f64| since.is_none_or(|t| now - t >= wait);
+        let due = if have_copy {
+            past(self.checked_ms, REFRESH_MS) && past(self.started_ms, ABANDONED_MS)
+        } else {
+            past(self.checked_ms, RETRY_MS)
+        };
+        if due {
+            self.started_ms = Some(now);
+        }
+        due
+    }
+
+    pub fn finished(&mut self, now: f64) {
+        self.checked_ms = Some(now);
+        self.started_ms = None;
+    }
+}
+
 pub fn accept(bytes: &[u8], previous: Option<&Index>) -> Result<Index, String> {
     if bytes.len() > MAX_BYTES {
         return Err(format!("index.json is larger than {MAX_BYTES} bytes"));
@@ -37,6 +69,43 @@ fn shrunk(what: &str, now: usize, before: usize) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    const T: f64 = 1_000_000.0;
+
+    #[test]
+    fn requests_before_the_first_copy_each_fetch_it() {
+        let mut r = Refresh::default();
+        assert!(r.start_if_due(false, T));
+        assert!(r.start_if_due(false, T + 1.0));
+    }
+
+    #[test]
+    fn a_failed_first_fetch_is_tried_again_after_a_minute() {
+        let mut r = Refresh::default();
+        assert!(r.start_if_due(false, T));
+        r.finished(T);
+        assert!(!r.start_if_due(false, T + RETRY_MS - 1.0));
+        assert!(r.start_if_due(false, T + RETRY_MS));
+    }
+
+    #[test]
+    fn one_request_at_a_time_refreshes_a_stale_copy() {
+        let mut r = Refresh::default();
+        r.finished(T);
+        assert!(!r.start_if_due(true, T + REFRESH_MS - 1.0));
+        assert!(r.start_if_due(true, T + REFRESH_MS));
+        assert!(!r.start_if_due(true, T + REFRESH_MS + 1.0));
+    }
+
+    #[test]
+    fn a_refresh_that_never_finished_does_not_block_the_next() {
+        let mut r = Refresh::default();
+        r.finished(T);
+        let started = T + REFRESH_MS;
+        assert!(r.start_if_due(true, started));
+        assert!(!r.start_if_due(true, started + ABANDONED_MS - 1.0));
+        assert!(r.start_if_due(true, started + ABANDONED_MS));
+    }
 
     fn bundled() -> Value {
         serde_json::from_str(&rustyard_core::registry::bundled()).unwrap()

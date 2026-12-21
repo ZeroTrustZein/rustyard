@@ -132,15 +132,11 @@ fn sandbox_check(dir: &Path) -> audit::Check {
 /// Combine the review with the other jobs' parts (every `*.json` in
 /// `parts`) into the comment. Prints `outcome=` and `until=` lines for
 /// `$GITHUB_OUTPUT`.
-pub(super) fn verdict(review: &Path, parts: &Path, out: &Path, auto: bool) -> Result<(), Vec<String>> {
+pub(super) fn verdict(review: &Path, parts: &Path, others: &Path, out: &Path, auto: bool) -> Result<(), Vec<String>> {
     let apps: Vec<audit::AppReview> = read_json(review)?;
-    let mut all = Vec::new();
-    for f in std::fs::read_dir(parts).into_iter().flatten().flatten() {
-        if f.path().extension().is_some_and(|e| e == "json") {
-            all.extend(read_json::<Vec<audit::Part>>(&f.path())?);
-        }
-    }
-    let Some(v) = audit::verdict(apps, all, auto) else {
+    let others = std::fs::read_to_string(others).map_err(|e| vec![format!("{}: {e}", others.display())])?;
+    let others: Vec<String> = others.lines().map(str::to_string).collect();
+    let Some(v) = audit::verdict(apps, job_parts(parts)?, auto, &others) else {
         println!("outcome=none");
         return Ok(());
     };
@@ -156,9 +152,43 @@ pub(super) fn verdict(review: &Path, parts: &Path, out: &Path, auto: bool) -> Re
     Ok(())
 }
 
+fn job_parts(parts: &Path) -> Result<Vec<audit::Part>, Vec<String>> {
+    let mut all = Vec::new();
+    for (job, checks) in audit::JOBS {
+        let file = parts.join(job).join(format!("{job}.json"));
+        if file.exists() {
+            let found: Vec<audit::Part> = read_json(&file)?;
+            all.extend(found.into_iter().filter(|p| checks.contains(&p.check.name.as_str())));
+        }
+    }
+    Ok(all)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_reports_only_the_checks_it_ran() {
+        let dir = std::env::temp_dir().join(format!("rustyard-registry-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let part = |name: &str| audit::Part {
+            app: "tool".into(),
+            check: audit::Check::new(name, audit::Outcome::Pass, "x"),
+        };
+        for job in ["inspect", "sandbox"] {
+            std::fs::create_dir_all(dir.join(job)).unwrap();
+            write_json(
+                &dir.join(job).join(format!("{job}.json")),
+                &[part(audit::SOURCE), part(audit::FLAGS), part(audit::SANDBOX)],
+            )
+            .unwrap();
+        }
+        write_json(&dir.join("sandbox/source.json"), &[part(audit::SOURCE)]).unwrap();
+        let found: Vec<String> = job_parts(&dir).unwrap().into_iter().map(|p| p.check.name).collect();
+        assert_eq!(found, [audit::FLAGS, audit::SANDBOX]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_sandbox_that_started_nothing_does_not_stop_the_listing() {

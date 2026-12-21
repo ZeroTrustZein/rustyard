@@ -1,6 +1,7 @@
 //! Which files of a repository Claude reads, within a budget.
 
 use crate::patches::Patches;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// About 70,000 tokens of source. Claude Haiku 5.5's tokenizer counts about
@@ -51,7 +52,7 @@ const RISKY: [&str; 34] = [
     "xor",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Priority {
     /// Runs at build or install time, or says how releases are built.
     Build,
@@ -64,13 +65,14 @@ pub enum Priority {
     Other,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct File {
     pub path: String,
     pub text: String,
     pub priority: Priority,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Collected {
     /// The files for each prompt, each within [`BUDGET`].
     pub prompts: Vec<Vec<File>>,
@@ -89,8 +91,7 @@ impl Collected {
 /// The files of `root` worth reading, with the copies of crates.io crates in
 /// `patches` read as their diffs.
 pub fn collect(root: &Path, patches: &Patches) -> Collected {
-    let mut paths = Vec::new();
-    walk(root, root, &mut paths);
+    let Tree { files: paths, links } = walk(root);
     let macro_dirs = macro_dirs(root, &paths);
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let copies: Vec<&Path> = patches
@@ -99,7 +100,10 @@ pub fn collect(root: &Path, patches: &Patches) -> Collected {
         .filter_map(|d| d.strip_prefix(&canonical).ok())
         .collect();
     let mut found = patches.diffs.clone();
-    let mut missed = Vec::new();
+    let mut missed: Vec<String> = unread_links(root, &links, &macro_dirs)
+        .into_iter()
+        .map(|l| format!("{l} (a link)"))
+        .collect();
     for rel in paths {
         if copies.iter().any(|c| rel.starts_with(c)) {
             continue;
@@ -109,11 +113,7 @@ pub fn collect(root: &Path, patches: &Patches) -> Collected {
             continue;
         };
         match std::fs::read(root.join(&rel)) {
-            Ok(bytes) if bytes.len() > MAX_FILE => {
-                if priority != Priority::Other {
-                    missed.push(format!("{name} (too large)"));
-                }
-            }
+            Ok(bytes) if bytes.len() > MAX_FILE => missed.push(format!("{name} (too large)")),
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => {
                     let priority = match priority {
@@ -133,8 +133,7 @@ pub fn collect(root: &Path, patches: &Patches) -> Collected {
                         priority,
                     });
                 }
-                Err(_) if priority != Priority::Other => missed.push(format!("{name} (not text)")),
-                Err(_) => {}
+                Err(_) => missed.push(format!("{name} (not text)")),
             },
             Err(e) => missed.push(format!("{name} ({e})")),
         }
@@ -193,28 +192,57 @@ pub fn macro_dirs(root: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every file under `dir`, relative to `root`, leaving out version control,
-/// build output and dependencies kept in the repository.
-pub fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+#[derive(Default)]
+pub struct Tree {
+    pub files: Vec<PathBuf>,
+    pub links: Vec<PathBuf>,
+}
+
+/// Every file and symbolic link under `root`, relative to it, leaving out
+/// version control.
+pub fn walk(root: &Path) -> Tree {
+    let mut tree = Tree::default();
+    walk_in(root, root, &mut tree);
+    tree
+}
+
+fn walk_in(root: &Path, dir: &Path, tree: &mut Tree) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let path = e.path();
         let Ok(kind) = e.file_type() else { continue };
-        if kind.is_symlink() {
-            continue;
-        }
-        let name = e.file_name().to_string_lossy().to_string();
         if kind.is_dir() {
-            if matches!(name.as_str(), ".git" | "target" | "node_modules") {
-                continue;
+            if e.file_name() != ".git" {
+                walk_in(root, &path, tree);
             }
-            walk(root, &path, out);
         } else if let Ok(rel) = path.strip_prefix(root) {
-            out.push(rel.to_path_buf());
+            let list = if kind.is_symlink() {
+                &mut tree.links
+            } else {
+                &mut tree.files
+            };
+            list.push(rel.to_path_buf());
         }
     }
+}
+
+pub fn unread_links(root: &Path, links: &[PathBuf], macro_dirs: &[PathBuf]) -> Vec<String> {
+    let Ok(canonical) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let is_read = |link: &Path| {
+        root.join(link).canonicalize().is_ok_and(|to| {
+            to.strip_prefix(&canonical)
+                .is_ok_and(|rel| !rel.starts_with(".git") && (to.is_dir() || priority(rel, macro_dirs).is_some()))
+        })
+    };
+    links
+        .iter()
+        .filter(|l| priority(l, macro_dirs).is_some() && !is_read(l))
+        .map(|l| l.to_string_lossy().replace('\\', "/"))
+        .collect()
 }
 
 /// How much a file matters, or `None` when it is not worth reading.
@@ -278,7 +306,7 @@ mod tests {
             ),
             ("README.md", "# tool"),
             (".git/config", "[core]"),
-            ("target/debug/x.rs", "fn x() {}"),
+            ("src/target/x.rs", "fn x() {}"),
         ]);
         let c = collect(&dir, &Patches::default());
         let order: Vec<&str> = c.files().map(|f| f.path.as_str()).collect();
@@ -290,10 +318,41 @@ mod tests {
                 "macros/Cargo.toml",
                 "macros/src/lib.rs",
                 "src/net.rs",
-                "src/main.rs"
+                "src/main.rs",
+                "src/target/x.rs"
             ]
         );
         assert!(c.missed.is_empty() && c.left_out == 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rust_file_that_was_not_read_is_named() {
+        let big = "x".repeat(MAX_FILE + 1);
+        let dir = repo(&[("src/main.rs", big.as_str()), ("src/latin.rs", "")]);
+        std::fs::write(dir.join("src/latin.rs"), b"// caf\xe9\n").unwrap();
+        let c = collect(&dir, &Patches::default());
+        assert_eq!(c.missed, ["src/latin.rs (not text)", "src/main.rs (too large)"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_text_nobody_reads_is_named() {
+        let dir = repo(&[
+            ("docs/net.txt", "use std::net::TcpStream;"),
+            ("shared/util.rs", "fn util() {}"),
+            ("src/main.rs", "fn main() {}"),
+        ]);
+        for (to, link) in [
+            ("../docs/net.txt", "net.rs"),
+            ("../shared/util.rs", "util.rs"),
+            ("/etc/hostname", "out.rs"),
+        ] {
+            std::os::unix::fs::symlink(to, dir.join("src").join(link)).unwrap();
+        }
+        let c = collect(&dir, &Patches::default());
+        assert_eq!(c.missed, ["src/net.rs (a link)", "src/out.rs (a link)"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

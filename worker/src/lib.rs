@@ -6,7 +6,6 @@
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use rustyard_api::data;
-use rustyard_api::refresh::{Outcome, Registry, Step, TIMEOUT_MS, Ticket};
 use rustyard_api::rustyard_core::registry::Index;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -16,10 +15,17 @@ use worker::{
     Result, event,
 };
 
-// Workers run one request at a time per isolate thread, so a thread-local is
-// enough.
+/// The registry as this isolate last saw it. Workers run one request at a
+/// time per isolate thread, so a thread-local is enough.
+#[derive(Default)]
+struct State {
+    index: Option<Rc<Index>>,
+    etag: Option<String>,
+    refresh: data::Refresh,
+}
+
 thread_local! {
-    static REGISTRY: RefCell<Registry> = RefCell::default();
+    static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
 #[event(fetch)]
@@ -93,65 +99,74 @@ fn respond(res: rustyard_api::Response) -> Result<Response> {
     Ok(out.with_status(res.status).with_headers(headers))
 }
 
-/// The index to answer with. Waits for a fetch only when there is no copy;
-/// a stale one answers at once while a fresh one is fetched in the
-/// background.
+/// The index to answer with. Waits for the first fetch; afterwards a stale
+/// copy answers at once while a fresh one is fetched in the background.
 async fn current(url: &str, ctx: &Context) -> Option<Rc<Index>> {
-    let url = format!("{}/index.json", url.trim_end_matches('/'));
-    match REGISTRY.with_borrow_mut(|registry| registry.next_step(now_ms())) {
-        Step::Answer => {}
-        Step::RefreshBehind(ticket) => ctx.wait_until(refresh(url, ticket)),
-        Step::FetchFirst(ticket) => refresh(url, ticket).await,
+    let now = Date::now().as_millis() as f64;
+    let (have, due) = STATE.with_borrow_mut(|s| {
+        let due = s.refresh.start_if_due(s.index.is_some(), now);
+        (s.index.clone(), due)
+    });
+    if due {
+        let refresh = refresh(format!("{}/index.json", url.trim_end_matches('/')));
+        if have.is_some() {
+            ctx.wait_until(refresh);
+        } else {
+            refresh.await;
+        }
     }
-    REGISTRY.with_borrow(Registry::index)
+    STATE.with_borrow(|s| s.index.clone())
 }
 
-/// Workers stop this clock between I/O, so it is the time of the last I/O.
-fn now_ms() -> u64 {
-    Date::now().as_millis()
-}
-
-async fn refresh(url: String, ticket: Ticket) {
-    let outcome = fetch_in_time(&url, &ticket).await;
-    if let Err(e) = REGISTRY.with_borrow_mut(|registry| registry.finish(&ticket, now_ms(), outcome)) {
-        // The error only, never a request.
-        worker::console_error!("registry refresh failed: {e}");
-    }
-}
-
-async fn fetch_in_time(url: &str, ticket: &Ticket) -> Outcome {
+async fn refresh(url: String) {
+    let (previous, etag) = STATE.with_borrow(|s| (s.index.clone(), s.etag.clone()));
     let controller = AbortController::default();
     let signal = controller.signal();
-    let fetched = Box::pin(fetch_index(url, ticket, &signal));
-    let outcome = match select(fetched, Delay::from(Duration::from_millis(TIMEOUT_MS))).await {
-        Either::Left((Ok(outcome), _)) => outcome,
-        Either::Left((Err(e), _)) => Outcome::Failed(e.to_string()),
-        Either::Right(_) => Outcome::Failed("index.json timed out".into()),
+    let fetched = Box::pin(fetch_index(&url, previous.as_deref(), etag.as_deref(), &signal));
+    let timeout = Delay::from(Duration::from_millis(data::FETCH_TIMEOUT_MS));
+    let outcome = match select(fetched, timeout).await {
+        Either::Left((outcome, _)) => outcome,
+        Either::Right(_) => {
+            controller.abort();
+            Err("index.json timed out".into())
+        }
     };
-    // Also closes a body that was not read to the end.
-    controller.abort();
-    outcome
+    STATE.with_borrow_mut(|s| {
+        s.refresh.finished(Date::now().as_millis() as f64);
+        match outcome {
+            Ok(Some((index, etag))) => {
+                s.index = Some(Rc::new(index));
+                s.etag = etag;
+            }
+            // Unchanged, or never published (404 before the first copy).
+            Ok(None) => {}
+            // Keep the copy we have. The error only, never a request.
+            Err(e) => worker::console_error!("registry refresh failed: {e}"),
+        }
+    });
 }
 
-async fn fetch_index(url: &str, ticket: &Ticket, signal: &AbortSignal) -> Result<Outcome> {
+type Fetched = Option<(Index, Option<String>)>;
+
+/// A new index and its ETag, `None` when nothing changed, or why the new
+/// one was not used.
+async fn fetch_index(url: &str, previous: Option<&Index>, etag: Option<&str>, signal: &AbortSignal) -> Result<Fetched> {
     let headers = Headers::new();
     headers.set("accept", "application/json")?;
-    if let Some(etag) = &ticket.etag {
-        headers.set("if-none-match", etag)?;
+    if let (Some(tag), Some(_)) = (etag, previous) {
+        headers.set("if-none-match", tag)?;
     }
     let mut init = RequestInit::new();
     init.with_headers(headers);
     let request = Request::new_with_init(url, &init)?;
     let mut res = Fetch::Request(request).send_with_signal(signal).await?;
     match res.status_code() {
+        304 if previous.is_some() => return Ok(None),
+        // A file that never existed is absent. One that disappears is more
+        // likely a broken deploy or an outage: keep the copy we have.
+        404 if previous.is_none() => return Ok(None),
         200 => {}
-        304 if ticket.etag.is_some() => return Ok(Outcome::Unchanged),
-        404 => return Ok(Outcome::Missing),
         code => return Err(format!("index.json: HTTP {code}").into()),
-    }
-    let etag = res.headers().get("etag")?;
-    if REGISTRY.with_borrow(|registry| registry.holds(etag.as_deref())) {
-        return Ok(Outcome::Unchanged);
     }
     let declared = res
         .headers()
@@ -168,5 +183,7 @@ async fn fetch_index(url: &str, ticket: &Ticket, signal: &AbortSignal) -> Result
             return Err("index.json is too large".into());
         }
     }
-    Ok(Outcome::New { bytes, etag })
+    let new_etag = res.headers().get("etag")?;
+    let index = data::accept(&bytes, previous).map_err(worker::Error::RustError)?;
+    Ok(Some((index, new_etag)))
 }

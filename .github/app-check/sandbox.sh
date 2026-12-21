@@ -84,7 +84,7 @@ jq -c '.[] | select(.target.linux != null) | {id, file: .target.linux}' "$review
       mkdir -p "$run/trace"
       printf '/app%s\n' "$program" >"$run/program"
       sudo chown sandbox "$run/trace"
-      sudo -u sandbox -- timeout -k 5 "$secs" strace -ff -qq -s 256 --decode-pids=pidns -o "$run/trace/trace" -- \
+      sudo -u sandbox -- timeout -k 5 "$secs" strace -ff -y -qq -s 256 --decode-pids=pidns -o "$run/trace/trace" -- \
         bwrap --unshare-all --die-with-parent --new-session --clearenv \
         --setenv HOME "$home" --setenv PATH /usr/bin:/bin --setenv LANG C.UTF-8 --setenv TERM dumb \
         --setenv APPIMAGE_EXTRACT_AND_RUN 1 \

@@ -7,7 +7,7 @@ A Cloudflare Worker with Rustyard's search API and a read-only remote MCP server
 | Part | What it does |
 |---|---|
 | `crates/core` | Registry, search and the public records. The same code the CLI, the app and the site generator use. Built without its `net` feature here: the Worker fetches through the Workers runtime. |
-| `crates/api` | Every answer: the REST endpoints, the MCP server, the checks on new registry data and when to fetch it (`refresh.rs`). Plain Rust, tested with `cargo test`. |
+| `crates/api` | Every answer: the REST endpoints, the MCP server, the checks on new registry data and when to fetch it (`data.rs`). Plain Rust, tested with `cargo test`. |
 | `worker/src/lib.rs` | The Workers shell: fetches the index and keeps it in memory, rate-limits, reads the request, writes the response. |
 
 Because search and records come from `crates/core`, the API ranks exactly like `rustyard search`. There is no second implementation to keep in step.
@@ -28,7 +28,7 @@ The contract is `site/openapi.json`, published as `https://rustyard.store/api/v1
 
 The Worker reads `index.json` from `DATA_URL` (`https://rustyard.store/api/v1`, the attested registry index the site republishes). It keeps it in memory and checks for a new version at most every 10 minutes, with `If-None-Match`. It keeps the copy it has when a fetch fails, times out (10 s), returns 404, is larger than 16 MB, fails the checks the CLI applies to a downloaded index, is older than the copy in use, or lists fewer than half the apps or programs.
 
-While it has a copy, it answers from that and refreshes it after the response. The refresh has 30 seconds before another request may start one, so a refresh the runtime cancels does not stop later ones. With no copy, every request fetches the index for itself, since a Worker cannot wait for another request's I/O. If that fails, requests get a `503` for 60 seconds before the next try.
+While it has a copy, it answers from that and refreshes it after the response. The refresh has 15 seconds before another request may start one, so a refresh the runtime cancels does not stop later ones. With no copy, every request fetches the index for itself, since a Worker cannot wait for another request's I/O. If that fails, requests get a `503` for 60 seconds before the next try.
 
 ## Cache
 

@@ -124,6 +124,11 @@ pub const DEPENDENCIES: &str = "Dependencies";
 pub const FLAGS: &str = "Red flags";
 pub const SOURCE: &str = "Source review";
 pub const SANDBOX: &str = "Sandbox run";
+pub const JOBS: [(&str, &[&str]); 3] = [
+    ("inspect", &[DEPENDENCIES, FLAGS, BUILD]),
+    ("source", &[SOURCE]),
+    ("sandbox", &[SANDBOX]),
+];
 
 pub struct Verdict {
     pub comment: String,
@@ -161,8 +166,9 @@ pub const RECHECK: &str = "<!-- rustyard-review-recheck: ";
 
 /// The comment and the verdict for `apps` with the `parts` other jobs wrote.
 /// `auto`: a maintainer added the `merge` label, so a pull request whose
-/// source review is clean merges once CI passes.
-pub fn verdict(mut apps: Vec<AppReview>, parts: Vec<Part>, auto: bool) -> Option<Verdict> {
+/// source review is clean merges once CI passes. `others`: files the pull
+/// request changes besides adding apps, which that label does not merge.
+pub fn verdict(mut apps: Vec<AppReview>, parts: Vec<Part>, auto: bool, others: &[String]) -> Option<Verdict> {
     if apps.is_empty() {
         return None;
     }
@@ -201,16 +207,20 @@ pub fn verdict(mut apps: Vec<AppReview>, parts: Vec<Part>, auto: bool) -> Option
         .flat_map(|a| &a.checks)
         .filter(|c| c.name == SOURCE)
         .all(|c| matches!(c.outcome, Outcome::Pass | Outcome::Noted));
+    let auto = auto && others.is_empty();
+    let merges = if !others.is_empty() {
+        by_hand(others)
+    } else if auto {
+        "It merges once CI passes.".to_string()
+    } else {
+        "A maintainer adds the `merge` label to merge it.".to_string()
+    };
     let head = match outcome {
-        Outcome::Pass if auto => "✅ Every check passed. It merges once CI passes.".to_string(),
-        Outcome::Pass => "✅ Every check passed. A maintainer adds the `merge` label to merge it.".to_string(),
-        Outcome::Noted | Outcome::Unproven if auto => "✅ Every check that decides passed. It merges once CI passes. \
+        Outcome::Pass => format!("✅ Every check passed. {merges}"),
+        Outcome::Noted | Outcome::Unproven => format!(
+            "✅ Every check that decides passed. {merges} \
              ⚠️ marks what is worth knowing, and ➖ what could not be confirmed: neither stops the listing."
-            .to_string(),
-        Outcome::Noted | Outcome::Unproven => "✅ Every check that decides passed. \
-             A maintainer adds the `merge` label to merge it. \
-             ⚠️ marks what is worth knowing, and ➖ what could not be confirmed: neither stops the listing."
-            .to_string(),
+        ),
         Outcome::Human if auto && source_clean => format!(
             "👀 A maintainer added the `merge` label, which accepts these, so it merges once CI passes:\n\n{}",
             reasons(&apps, outcome)
@@ -219,6 +229,9 @@ pub fn verdict(mut apps: Vec<AppReview>, parts: Vec<Part>, auto: bool) -> Option
             Some(t) => format!("⏳ Not yet: this check runs again on its own after {t}."),
             None => "⏳ Not yet: a maintainer can re-run this check later.".to_string(),
         },
+        Outcome::Human if !others.is_empty() => {
+            format!("👀 A maintainer decides on:\n\n{}\n{merges}", reasons(&apps, outcome))
+        }
         Outcome::Human => format!("👀 A maintainer decides on:\n\n{}", reasons(&apps, outcome)),
         Outcome::Fail => format!(
             "❌ Not ready to merge:\n\n{}\nA maintainer will look at it with you.",
@@ -273,6 +286,19 @@ pub fn verdict(mut apps: Vec<AppReview>, parts: Vec<Part>, auto: bool) -> Option
         outcome,
         until,
     })
+}
+
+fn by_hand(others: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let shown: Vec<String> = others.iter().take(SHOWN).map(|f| format!("`{}`", plain(f))).collect();
+    let more = match others.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "It changes more than new apps ({}{more}), so a maintainer reads those changes and merges it by hand.",
+        shown.join(", ")
+    )
 }
 
 /// One line for each check that gave `outcome`, the one that decides the verdict.
@@ -412,6 +438,7 @@ pub fn plain(s: &str) -> String {
 pub fn sandbox_findings(trace: &str, program: &str, home: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut network = Network::default();
+    let mut cwd = home.to_string();
     let mut note = |s: String| {
         if !found.contains(&s) {
             found.push(s);
@@ -453,11 +480,13 @@ pub fn sandbox_findings(trace: &str, program: &str, home: &str) -> Vec<String> {
             note("tried to trace another process".into());
         } else if call.starts_with("memfd_create(") {
             note("created an anonymous in-memory file (memfd_create)".into());
-        } else if let Some(path) = opened_path(call)
+        } else if let Some(to) = changed_folder(call, &cwd) {
+            cwd = to;
+        } else if let Some(path) = opened_path(call, &cwd)
             && is_bait(&path, home)
         {
             note(format!("opened a credentials file planted as bait: {path}"));
-        } else if let Some(path) = written_path(call)
+        } else if let Some(path) = written_path(call, &cwd)
             && let Some(why) = suspicious_write(&path, home)
         {
             note(format!("{why}: {path}"));
@@ -643,11 +672,53 @@ fn is_bait(path: &str, home: &str) -> bool {
     })
 }
 
-fn opened_path(call: &str) -> Option<String> {
+fn paths(call: &str, cwd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = call;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('"') else { break };
+        let folder = rest[..start]
+            .strip_suffix(">, ")
+            .and_then(|b| b.rsplit_once('<'))
+            .map_or(cwd, |(_, folder)| folder);
+        out.push(absolute(folder, &after[..end]));
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+fn absolute(folder: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let from = if path.starts_with('/') { "" } else { folder };
+    for part in from.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn changed_folder(call: &str, cwd: &str) -> Option<String> {
+    if !call.trim_end().ends_with("= 0") {
+        return None;
+    }
+    if call.starts_with("chdir(") {
+        return paths(call, cwd).into_iter().next();
+    }
+    let folder = call.strip_prefix("fchdir(")?.split_once('<')?.1.split_once('>')?.0;
+    Some(folder.to_string())
+}
+
+fn opened_path(call: &str, cwd: &str) -> Option<String> {
     ["open(", "openat(", "openat2(", "creat("]
         .iter()
         .any(|c| call.starts_with(c))
-        .then(|| first_string(call))
+        .then(|| paths(call, cwd).into_iter().next())
         .flatten()
 }
 
@@ -715,7 +786,7 @@ fn first_string(call: &str) -> Option<String> {
 }
 
 /// The path a call creates, writes, renames to or deletes, if it does.
-fn written_path(call: &str) -> Option<String> {
+fn written_path(call: &str, cwd: &str) -> Option<String> {
     let name = call.split('(').next()?;
     let writes = match name {
         "open" | "openat" | "openat2" => ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"]
@@ -730,14 +801,7 @@ fn written_path(call: &str) -> Option<String> {
     if !writes || (matches!(name, "mkdir" | "mkdirat") && call.contains("= -1 EEXIST")) {
         return None;
     }
-    let mut strings = Vec::new();
-    let mut rest = call;
-    while let Some(s) = rest.find('"') {
-        let after = &rest[s + 1..];
-        let Some(e) = after.find('"') else { break };
-        strings.push(after[..e].to_string());
-        rest = &after[e + 1..];
-    }
+    let mut strings = paths(call, cwd);
     match name {
         "rename" | "renameat" | "renameat2" | "symlink" | "symlinkat" | "link" | "linkat" => strings.pop(),
         _ => strings.into_iter().next(),
@@ -761,9 +825,6 @@ fn suspicious_write(path: &str, home: &str) -> Option<&'static str> {
         ".pam_environment",
         ".xprofile",
     ];
-    if !path.starts_with('/') {
-        return None;
-    }
     if let Some(rel) = path.strip_prefix(home).and_then(|r| r.strip_prefix('/')) {
         return PERSIST
             .iter()
@@ -783,6 +844,10 @@ fn suspicious_write(path: &str, home: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verdict(apps: Vec<AppReview>, parts: Vec<Part>, auto: bool) -> Option<Verdict> {
+        super::verdict(apps, parts, auto, &[])
+    }
 
     fn app(id: &str, outcomes: &[Outcome]) -> AppReview {
         AppReview {
@@ -840,6 +905,36 @@ mod tests {
         assert!(v.comment.contains("https://rustyard.store/apps/tool/"));
         let v = verdict(vec![app("tool", &[Outcome::Pass])], passed("tool"), false).unwrap();
         assert!(v.comment.contains("adds the `merge` label to merge it"));
+    }
+
+    #[test]
+    fn changes_beyond_new_apps_are_named_and_merged_by_hand() {
+        let others = ["registry/apps/listed.toml".to_string(), "registry/security.toml".into()];
+        let mut unclean = passed("tool");
+        unclean.retain(|p| p.check.name != SOURCE);
+        for parts in [passed("tool"), unclean] {
+            let apps = vec![app("tool", &[Outcome::Pass])];
+            let v = super::verdict(apps, parts, true, &others).unwrap();
+            assert!(
+                v.comment.contains(
+                    "It changes more than new apps (`registry/apps/listed.toml`, `registry/security.toml`), \
+                     so a maintainer reads those changes and merges it by hand."
+                ),
+                "{}",
+                v.comment
+            );
+            assert!(!v.comment.contains("merges once CI passes"), "{}", v.comment);
+            assert!(!v.comment.contains("to merge it"), "{}", v.comment);
+        }
+    }
+
+    #[test]
+    fn every_later_check_has_one_job() {
+        let mut owned: Vec<&str> = JOBS.iter().flat_map(|(_, checks)| *checks).copied().collect();
+        let mut expected: Vec<&str> = LATER_CHECKS.into_iter().chain([BUILD]).collect();
+        owned.sort();
+        expected.sort();
+        assert_eq!(owned, expected);
     }
 
     #[test]
@@ -1133,6 +1228,38 @@ write(1, "\0\1\0\0\0\1\0\0\0\0\0\0 not a lookup\n", 26) = 26
             [
                 format!("opened a credentials file planted as bait: {HOME}/.aws/credentials"),
                 format!("opened a credentials file planted as bait: {HOME}/.ssh/id_rsa"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_relative_path_is_followed_to_the_file_it_names() {
+        let trace = r#"
+execve("/app/tool", ["/app/tool"], 0x7ffd) = 0
+open(".aws/credentials", O_RDONLY) = 3</home/sandbox/.aws/credentials>
+openat(AT_FDCWD</home/sandbox>, ".npmrc", O_RDONLY) = 3</home/sandbox/.npmrc>
+openat(4</home/sandbox/.ssh>, "id_ed25519", O_RDONLY) = 5</home/sandbox/.ssh/id_ed25519>
+openat(AT_FDCWD</home/sandbox>, "../sandbox/./.netrc", O_RDONLY) = 3</home/sandbox/.netrc>
+openat(AT_FDCWD</home/sandbox>, ".cache/tool", O_WRONLY|O_CREAT, 0644) = 3</home/sandbox/.cache/tool>
+renameat2(AT_FDCWD</tmp>, "x", 6</home/sandbox>, ".bashrc", 0) = 0
+chdir(".config") = 0
+mkdir("autostart", 0755) = 0
+fchdir(7</home/sandbox/.gnupg>) = 0
+open("private-keys-v1.d/key.key", O_RDONLY) = 3
+chdir("/etc") = -1 EACCES (Permission denied)
+unlink("x") = 0
+"#;
+        assert_eq!(
+            sandbox_findings(trace, APP, HOME),
+            [
+                "opened a credentials file planted as bait: /home/sandbox/.aws/credentials",
+                "opened a credentials file planted as bait: /home/sandbox/.npmrc",
+                "opened a credentials file planted as bait: /home/sandbox/.ssh/id_ed25519",
+                "opened a credentials file planted as bait: /home/sandbox/.netrc",
+                "changed a startup or login file: /home/sandbox/.bashrc",
+                "changed a startup or login file: /home/sandbox/.config/autostart",
+                "opened a credentials file planted as bait: /home/sandbox/.gnupg/private-keys-v1.d/key.key",
+                "changed a startup or login file: /home/sandbox/.gnupg/x",
             ]
         );
     }

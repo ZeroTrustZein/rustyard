@@ -140,8 +140,16 @@ fn main() -> ExitCode {
             }
             Ok(())
         }
-        ["verdict", review, parts, out, rest @ ..] if rest.len() <= 1 && rest.iter().all(|a| *a == "--auto") => {
-            verdict(Path::new(review), Path::new(parts), Path::new(out), !rest.is_empty())
+        ["verdict", review, parts, others, out, rest @ ..]
+            if rest.len() <= 1 && rest.iter().all(|a| *a == "--auto") =>
+        {
+            verdict(
+                Path::new(review),
+                Path::new(parts),
+                Path::new(others),
+                Path::new(out),
+                !rest.is_empty(),
+            )
         }
         ["partials", base, dir, ids @ ..] => partials(Path::new(base), Path::new(dir), ids, &rfc3339(now_secs())[..10]),
         ["suggest", dir, index, rest @ ..] => match suggest_options(rest) {
@@ -153,7 +161,7 @@ fn main() -> ExitCode {
         ["quotes", dir, ids @ ..] => quotes(Path::new(dir), ids),
         ["attach", dir, index, out] => attach(Path::new(dir), Path::new(index), Path::new(out)),
         _ => Err(vec![
-            "usage: rustyard-registry validate <dir> | build <dir> <out.json> [previous.json] [--full] [--sample N] [--compat compat.json] | check <dir> [<id>...] | review <dir> <out.json> <manifest.toml>... | sandbox <review.json> <runs-dir> <out.json> | verdict <review.json> <parts-dir> <out.md> [--auto] | partials <base-dir> <dir> [<id>...] | suggest <dir> <index.json> [<id>...] [--write | --ignore-claims] | quotes <dir> [<id>...] | attach <dir> <index.json> <out.json>"
+            "usage: rustyard-registry validate <dir> | build <dir> <out.json> [previous.json] [--full] [--sample N] [--compat compat.json] | check <dir> [<id>...] | review <dir> <out.json> <manifest.toml>... | sandbox <review.json> <runs-dir> <out.json> | verdict <review.json> <parts-dir> <other-files.txt> <out.md> [--auto] | partials <base-dir> <dir> [<id>...] | suggest <dir> <index.json> [<id>...] [--write | --ignore-claims] | quotes <dir> [<id>...] | attach <dir> <index.json> <out.json>"
                 .into(),
         ]),
     };

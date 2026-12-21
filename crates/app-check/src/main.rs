@@ -1,14 +1,16 @@
 //! The New app check's look at a submitted app's source, at the release tag
-//! Rustyard would install: cargo-deny checks its dependencies, and Claude
-//! reads the code where harm usually hides. It never builds or runs the code.
+//! Rustyard would install. Each command is its own job, so that the one with
+//! the Anthropic key touches nothing of the app but text already collected:
 //!
-//! `rustyard-app-check source <review.json> <src-root> <crates-dir> <deny.toml> <out.json>`
-//! reads the apps from the `review` job's `review.json`, finds each one's
-//! clone in `<src-root>/<id>` and what `crates.sh` found in its programs in
-//! `<crates-dir>/<id>`, and writes one part per app and check for the
-//! `verdict` job. With `SOURCE_REVIEWS` set to a folder, it keeps each review
-//! Claude finishes there and reuses it for the same release instead of
-//! paying for it again.
+//! - `collect` picks the files Claude reads.
+//! - `inspect` runs the free checks: cargo-deny, the fixed rules and the build.
+//! - `source` has Claude read what `collect` picked. With `SOURCE_REVIEWS` set
+//!   to a folder, it keeps each review Claude finishes there and reuses it for
+//!   the same release instead of paying for it again.
+//!
+//! All read the apps from the `review` job's `review.json` and find each one's
+//! clone in `<src-root>/<id>`. `inspect` and `source` write one part per app
+//! and check for the `verdict` job. None builds or runs the app's code.
 
 mod build;
 mod collect;
@@ -18,6 +20,7 @@ mod kept;
 mod patches;
 mod review;
 
+use collect::Collected;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::ExitCode;
@@ -78,25 +81,33 @@ pub const DEPENDENCIES: &str = "Dependencies";
 pub const BUILD: &str = "Build match";
 pub const FLAGS: &str = "Red flags";
 
+const USAGE: &str = "usage: rustyard-app-check collect <review.json> <src-root> <files.json> \
+| inspect <review.json> <src-root> <crates-dir> <deny.toml> <out.json> \
+| source <review.json> <files.json> <out.json>";
+
+#[derive(Serialize, Deserialize)]
+struct Material {
+    app: String,
+    commit: Option<String>,
+    collected: Collected,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [cmd, review, root, crates, deny_toml, out] = args.as_slice() else {
-        eprintln!("usage: rustyard-app-check source <review.json> <src-root> <crates-dir> <deny.toml> <out.json>");
-        return ExitCode::from(2);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let done = match args.as_slice() {
+        ["collect", review, root, out] => collect_all(review, Path::new(root), out).await,
+        ["inspect", review, root, crates, deny_toml, out] => {
+            inspect_all(review, Path::new(root), Path::new(crates), Path::new(deny_toml), out).await
+        }
+        ["source", review, files, out] => review_all(review, files, out).await,
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
     };
-    if cmd != "source" {
-        eprintln!("unknown command: {cmd}");
-        return ExitCode::from(2);
-    }
-    let paths = Paths {
-        review: Path::new(review),
-        root: Path::new(root),
-        crates: Path::new(crates),
-        deny_toml: Path::new(deny_toml),
-        out: Path::new(out),
-    };
-    match run(&paths).await {
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
@@ -105,24 +116,77 @@ async fn main() -> ExitCode {
     }
 }
 
-struct Paths<'a> {
-    review: &'a Path,
-    root: &'a Path,
-    crates: &'a Path,
-    deny_toml: &'a Path,
-    out: &'a Path,
+fn read_json<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))
 }
 
-async fn run(paths: &Paths<'_>) -> Result<(), String> {
-    let Paths {
-        review,
-        root,
-        crates,
-        deny_toml,
-        out,
-    } = *paths;
-    let text = std::fs::read_to_string(review).map_err(|e| format!("{}: {e}", review.display()))?;
-    let apps: Vec<App> = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", review.display()))?;
+fn write_json(path: &str, value: &impl Serialize) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| format!("{path}: {e}"))
+}
+
+fn add(parts: &mut Vec<Part>, app: &str, checks: Vec<Check>) {
+    for check in checks {
+        println!("{app}: {}: {:?}: {}", check.name, check.outcome, check.detail);
+        parts.push(Part {
+            app: app.to_string(),
+            check,
+        });
+    }
+}
+
+fn no_source(target: &Target) -> &'static str {
+    match target.tag {
+        None => "No release tag to read the source at.",
+        Some(_) => "The source at the release tag could not be fetched.",
+    }
+}
+
+async fn collect_all(review: &str, root: &Path, out: &str) -> Result<(), String> {
+    let mut found = Vec::new();
+    for app in read_json::<Vec<App>>(review)? {
+        let src = root.join(&app.id);
+        if app.target.is_none() || !src.join(".git").exists() {
+            continue;
+        }
+        let patches = patches::check(&src).await;
+        let collected = collect::collect(&src, &patches);
+        println!("{}: {} files to read", app.id, collected.files().count());
+        found.push(Material {
+            commit: kept::commit(&src),
+            collected,
+            app: app.id,
+        });
+    }
+    write_json(out, &found)
+}
+
+async fn inspect_all(review: &str, root: &Path, crates: &Path, deny_toml: &Path, out: &str) -> Result<(), String> {
+    let mut parts = Vec::new();
+    for app in read_json::<Vec<App>>(review)? {
+        let Some(target) = app.target else { continue };
+        let src = root.join(&app.id);
+        let checks = if src.join(".git").exists() {
+            let patches = patches::check(&src).await;
+            let mut checks = vec![flags::check(&src)];
+            if !target.files.is_empty() {
+                checks.push(build::check(&src, &crates.join(&app.id)));
+            }
+            checks.push(deny::check(&src, deny_toml, &patches));
+            checks
+        } else {
+            [DEPENDENCIES, FLAGS, BUILD]
+                .map(|name| Check::new(name, Outcome::Human, no_source(&target)))
+                .into()
+        };
+        add(&mut parts, &app.id, checks);
+    }
+    write_json(out, &parts)
+}
+
+async fn review_all(review: &str, files: &str, out: &str) -> Result<(), String> {
+    let found: Vec<Material> = read_json(files)?;
     let client = std::env::var("ANTHROPIC_API_KEY")
         .is_ok_and(|k| !k.is_empty())
         .then(anthropic::Client::from_env)
@@ -132,68 +196,41 @@ async fn run(paths: &Paths<'_>) -> Result<(), String> {
         .filter(|d| !d.is_empty())
         .map(std::path::PathBuf::from);
     let mut parts = Vec::new();
-    for app in apps {
+    for app in read_json::<Vec<App>>(review)? {
         let Some(target) = app.target else { continue };
-        let src = root.join(&app.id);
-        let checks = if !src.join(".git").exists() {
-            let why = match target.tag {
-                None => "No release tag to read the source at.",
-                Some(_) => "The source at the release tag could not be fetched.",
-            };
-            vec![
-                Check::new(DEPENDENCIES, Outcome::Human, why),
-                Check::new(FLAGS, Outcome::Human, why),
-                Check::new(BUILD, Outcome::Human, why),
-                Check::new(SOURCE, Outcome::Human, why),
-            ]
-        } else {
-            let patches = patches::check(&src).await;
-            let mut checks = vec![deny::check(&src, deny_toml, &patches), flags::check(&src)];
-            if !target.files.is_empty() {
-                checks.push(build::check(&src, &crates.join(&app.id)));
-            }
-            let free_failed = checks.iter().any(|c| c.outcome == Outcome::Fail);
-            let repo = format!("{}/{}", target.owner, target.repo);
-            let release = reviews.as_deref().zip(kept::commit(&src));
-            let earlier = release
-                .as_ref()
-                .and_then(|(dir, commit)| kept::read(dir, &repo, commit));
-            let source = match (gate(&app.checks, free_failed, limit.as_deref(), earlier), &client) {
-                (Some(held), _) => held,
-                (None, Some(c)) => {
-                    let check = review::review(c, &repo, &src, &patches).await;
-                    if let Some((dir, commit)) = &release {
-                        kept::write(dir, &repo, commit, &check);
+        let check = match found.iter().find(|m| m.app == app.id) {
+            None => Check::new(SOURCE, Outcome::Human, no_source(&target)),
+            Some(m) => {
+                let repo = format!("{}/{}", target.owner, target.repo);
+                let release = reviews.as_deref().zip(m.commit.as_deref());
+                let earlier = release.and_then(|(dir, commit)| kept::read(dir, &repo, commit));
+                match (gate(&app.checks, limit.as_deref(), earlier), &client) {
+                    (Some(held), _) => held,
+                    (None, Some(c)) => {
+                        let check = review::review(c, &repo, &m.collected).await;
+                        if let Some((dir, commit)) = release {
+                            kept::write(dir, &repo, commit, &check);
+                        }
+                        check
                     }
-                    check
+                    (None, None) => Check::new(SOURCE, Outcome::Human, "Not reviewed: `ANTHROPIC_API_KEY` is not set."),
                 }
-                (None, None) => Check::new(SOURCE, Outcome::Human, "Not reviewed: `ANTHROPIC_API_KEY` is not set."),
-            };
-            checks.push(source);
-            checks
+            }
         };
-        for check in checks {
-            println!("{}: {}: {:?}: {}", app.id, check.name, check.outcome, check.detail);
-            parts.push(Part {
-                app: app.id.clone(),
-                check,
-            });
-        }
+        add(&mut parts, &app.id, vec![check]);
     }
-    let json = serde_json::to_string_pretty(&parts).map_err(|e| e.to_string())?;
-    std::fs::write(out, json).map_err(|e| format!("{}: {e}", out.display()))
+    write_json(out, &parts)
 }
 
 /// Why Claude does not review an app now, if it does not. Claude is paid
-/// for, so it does not read an app that a check the `review` job ran or a
-/// free check of its source (`free_failed`) already failed, and it reads only
-/// within the workflow's limits (`limit`: why not). An `earlier` review of
+/// for, so it does not read an app that a check the `review` job ran already
+/// failed, and it reads only within the workflow's limits (`limit`: why not). An `earlier` review of
 /// the same release stands in for it, asked or not. A check that
 /// needs a maintainer does not hold it back: the maintainer decides with the
 /// review.
-fn gate(prior: &[Prior], free_failed: bool, limit: Option<&str>, earlier: Option<Check>) -> Option<Check> {
+fn gate(prior: &[Prior], limit: Option<&str>, earlier: Option<Check>) -> Option<Check> {
     let any = |o: &str| prior.iter().any(|p| p.outcome == o);
-    if any("fail") || free_failed {
+    if any("fail") {
         return Some(Check::new(SOURCE, Outcome::Human, "Not run: another check failed."));
     }
     if any("wait") {
@@ -245,25 +282,21 @@ mod tests {
 
     #[test]
     fn claude_reads_what_no_other_check_failed() {
-        assert!(gate(&prior(&["pass", "pass"]), false, None, None).is_none());
-        assert!(gate(&prior(&["pass", "human"]), false, None, None).is_none());
+        assert!(gate(&prior(&["pass", "pass"]), None, None).is_none());
+        assert!(gate(&prior(&["pass", "human"]), None, None).is_none());
         assert_eq!(
-            gate(&prior(&["pass", "wait"]), false, None, None).unwrap().outcome,
+            gate(&prior(&["pass", "wait"]), None, None).unwrap().outcome,
             Outcome::Wait
         );
         assert_eq!(
-            gate(&prior(&["wait", "fail"]), false, None, None).unwrap().outcome,
-            Outcome::Human
-        );
-        assert_eq!(
-            gate(&prior(&["pass"]), true, None, None).unwrap().outcome,
+            gate(&prior(&["wait", "fail"]), None, None).unwrap().outcome,
             Outcome::Human
         );
     }
 
     #[test]
     fn the_workflow_limit_stops_a_review() {
-        let held = gate(&prior(&["pass"]), false, Some("too many checks today."), None).unwrap();
+        let held = gate(&prior(&["pass"]), Some("too many checks today."), None).unwrap();
         assert_eq!(
             (held.outcome, held.detail.as_str()),
             (Outcome::Human, "Not run: too many checks today.")
@@ -279,23 +312,16 @@ mod tests {
                 "From the last review of this release: clean.",
             ))
         };
-        let kept = gate(&prior(&["pass"]), false, Some("paused."), earlier()).unwrap();
+        let kept = gate(&prior(&["pass"]), Some("paused."), earlier()).unwrap();
         assert_eq!(kept.outcome, Outcome::Pass);
+        assert_eq!(gate(&prior(&["pass"]), None, earlier()).unwrap().outcome, Outcome::Pass);
+        assert!(gate(&prior(&["pass"]), None, None).is_none());
         assert_eq!(
-            gate(&prior(&["pass"]), false, None, earlier()).unwrap().outcome,
-            Outcome::Pass
-        );
-        assert!(gate(&prior(&["pass"]), false, None, None).is_none());
-        assert_eq!(
-            gate(&prior(&["pass"]), true, Some("paused."), earlier())
-                .unwrap()
-                .outcome,
+            gate(&prior(&["fail"]), Some("paused."), earlier()).unwrap().outcome,
             Outcome::Human
         );
         assert_eq!(
-            gate(&prior(&["wait"]), false, Some("paused."), earlier())
-                .unwrap()
-                .outcome,
+            gate(&prior(&["wait"]), Some("paused."), earlier()).unwrap().outcome,
             Outcome::Wait
         );
     }

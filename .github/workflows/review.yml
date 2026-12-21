@@ -5,9 +5,12 @@ name: New app check
 #
 # - review: where its files came from (provenance), who publishes it, how old
 #   the release is and, for a new project, VirusTotal's verdict.
-# - source: cargo-deny on its dependencies, each crate it builds from a copy
-#   in its repository compared with crates.io, and Claude reading its source
-#   and those copies' changes at the release tag, unless another check failed.
+# - inspect: cargo-deny on its dependencies, each crate it builds from a copy
+#   in its repository compared with crates.io, fixed rules over its source, and
+#   the crates in its programs compared with that source.
+# - collect and source: Claude reading its source and those copies' changes at
+#   the release tag, unless another check failed. `collect` picks the files, so
+#   that the job with the key handles only their text.
 #   Claude is paid for, so it reads the source only when a maintainer adds
 #   the `merge` label. Every other run reuses the pull request's last review
 #   of the same release, or leaves the source review paused, and the free
@@ -21,9 +24,10 @@ name: New app check
 #   Claude read the source (or reuses its review of the same release), and
 #   the pull request merges once CI passes if no check failed and Claude found
 #   nothing suspicious: adding the label accepts what else a maintainer was
-#   asked to decide. Otherwise it says why and takes the label off. An app
-#   listed without proof of its build has no Verified build badge, which the
-#   Registry workflow sets.
+#   asked to decide. Otherwise it says why and takes the label off. One that
+#   changes more than new apps is merged by hand. An app listed without proof
+#   of its build has no Verified build badge, which the Registry workflow
+#   sets.
 #
 # A push that changes no manifest, such as merging main into the branch,
 # keeps the last verdict instead of checking again. Adding the `recheck`
@@ -71,6 +75,7 @@ jobs:
       all_added: ${{ steps.read.outputs.all_added }}
       input: ${{ steps.read.outputs.input }}
       previous: ${{ steps.same.outputs.previous }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
       claude_limit: ${{ steps.limit.outputs.claude_limit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,7 +89,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          mkdir -p "$RUNNER_TEMP/submitted"
+          mkdir -p "$RUNNER_TEMP/submitted" out
+          : > out/other-files.txt
           git fetch -q --depth=1 origin "$HEAD_SHA"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate \
             --jq '.[] | [.status, .filename] | @tsv' > "$RUNNER_TEMP/files.tsv"
@@ -96,7 +102,10 @@ jobs:
             elif [[ $status == modified && $f == registry/incumbents.toml ]]; then
               incumbents=true
               git show "FETCH_HEAD:$f" | head -c 1048576 > "$RUNNER_TEMP/incumbents-head.toml"
-            else only_new=false; fi
+            else
+              only_new=false
+              printf '%s\n' "$f" >> out/other-files.txt
+            fi
             [[ $f =~ ^registry/apps/[a-z0-9][a-z0-9-]*\.toml$ ]] || continue
             [ "$status" = added ] || all_added=false
             [ "$status" != removed ] || continue
@@ -110,10 +119,14 @@ jobs:
             git fetch -q --depth=1 origin "$merge_base"
             git show "$merge_base:registry/incumbents.toml" > "$RUNNER_TEMP/incumbents-base.toml"
             python3 .github/app-check/incumbents-added.py "$RUNNER_TEMP/incumbents-base.toml" \
-              "$RUNNER_TEMP/incumbents-head.toml" "$RUNNER_TEMP"/submitted/*.toml || only_new=false
+              "$RUNNER_TEMP/incumbents-head.toml" "$RUNNER_TEMP"/submitted/*.toml || {
+                only_new=false
+                echo registry/incumbents.toml >> out/other-files.txt
+              }
           fi
           input=$({
             echo "$only_new"
+            cat out/other-files.txt
             for f in "$RUNNER_TEMP"/submitted/*.toml; do
               [ -e "$f" ] || continue
               echo "== ${f##*/}"
@@ -170,6 +183,12 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.read.outputs.apps != '0' && steps.same.outputs.previous == ''
+      - name: Build the checks
+        if: steps.read.outputs.apps != '0' && steps.same.outputs.previous == ''
+        run: |
+          cargo build -q -p rustyard-core --bin rustyard-registry
+          cargo build -q -p rustyard-app-check
+          cp target/debug/rustyard-registry target/debug/rustyard-app-check out/
       - name: Review
         if: steps.read.outputs.apps != '0' && steps.same.outputs.previous == ''
         env:
@@ -177,11 +196,7 @@ jobs:
           VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
           RUSTYARD_RECHECK: ${{ contains(github.event.pull_request.labels.*.name, 'recheck') }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-        run: |
-          cargo build -q -p rustyard-core --bin rustyard-registry
-          mkdir -p out
-          cp target/debug/rustyard-registry out/
-          target/debug/rustyard-registry review registry out/review.json "$RUNNER_TEMP"/submitted/*.toml
+        run: out/rustyard-registry review registry out/review.json "$RUNNER_TEMP"/submitted/*.toml
       - name: Fetch the source reviews of earlier runs
         if: steps.read.outputs.apps != '0' && steps.same.outputs.previous == ''
         env:
@@ -189,58 +204,68 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: bash .github/app-check/kept-reviews.sh "$PR" out/source-reviews
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         if: steps.read.outputs.apps != '0' && steps.same.outputs.previous == ''
         with:
           name: review
           path: out/
           retention-days: 7
 
-  source:
+  collect:
     needs: review
     if: needs.review.outputs.apps != '0' && needs.review.outputs.previous == ''
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     permissions: {}
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: review
+          artifact-ids: ${{ needs.review.outputs.artifact }}
           path: review
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
-        with:
-          tool: cargo-deny@0.22.3
       - name: Fetch each app's source at its release tag
+        run: bash .github/app-check/clone.sh review/review.json "$RUNNER_TEMP/src"
+      - name: Pick the files Claude reads
         run: |
-          mkdir -p "$RUNNER_TEMP/src"
-          jq -r '.[] | select(.target.tag != null) | [.id, .target.owner, .target.repo, .target.tag] | @tsv' review/review.json |
-          while IFS=$'\t' read -r id owner repo tag; do
-            [[ $id =~ ^[a-z0-9][a-z0-9-]*$ ]] || continue
-            git -c core.hooksPath=/dev/null -c advice.detachedHead=false clone -q --depth 1 \
-              --branch "$tag" --no-recurse-submodules "https://github.com/$owner/$repo" "$RUNNER_TEMP/src/$id" ||
-              echo "$id: could not fetch $owner/$repo at $tag"
-          done
-      - name: List the crates each app's programs were built with
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq rpm2cpio cpio p7zip-full
-          bash .github/app-check/crates.sh review/review.json "$RUNNER_TEMP/crates"
+          chmod +x review/rustyard-app-check
+          review/rustyard-app-check collect review/review.json "$RUNNER_TEMP/src" source-files.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: source-files
+          path: source-files.json
+          retention-days: 7
+
+  source:
+    needs: [review, collect]
+    if: needs.review.outputs.apps != '0' && needs.review.outputs.previous == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions: {}
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.review.outputs.artifact }}
+          path: review
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.collect.outputs.artifact }}
+          path: files
       - name: Review the source
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_LIMIT: ${{ needs.review.outputs.claude_limit }}
           SOURCE_REVIEWS: review/source-reviews
         run: |
-          cargo build -q -p rustyard-app-check
+          chmod +x review/rustyard-app-check
           mkdir -p parts "$SOURCE_REVIEWS"
-          target/debug/rustyard-app-check source review/review.json "$RUNNER_TEMP/src" "$RUNNER_TEMP/crates" \
-            "$GITHUB_WORKSPACE/.github/app-check/deny.toml" parts/source.json
+          review/rustyard-app-check source review/review.json files/source-files.json parts/source.json
       # An artifact, because GitHub gives pull_request_target runs a read-only
       # cache. The next run's review job fetches it (kept-reviews.sh).
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -251,9 +276,52 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: part-source
           path: parts/source.json
+          retention-days: 7
+
+  inspect:
+    needs: review
+    if: needs.review.outputs.apps != '0' && needs.review.outputs.previous == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions: {}
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.review.outputs.artifact }}
+          path: review
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Fetch each app's source at its release tag
+        run: bash .github/app-check/clone.sh review/review.json "$RUNNER_TEMP/src"
+      - name: List the crates each app's programs were built with
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq rpm2cpio cpio p7zip-full
+          bash .github/app-check/crates.sh review/review.json "$RUNNER_TEMP/crates"
+      - name: Check the source
+        run: |
+          chmod +x review/rustyard-app-check
+          mkdir -p parts
+          review/rustyard-app-check inspect review/review.json "$RUNNER_TEMP/src" "$RUNNER_TEMP/crates" \
+            "$GITHUB_WORKSPACE/.github/app-check/deny.toml" parts/inspect.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: part-inspect
+          path: parts/inspect.json
           retention-days: 7
 
   sandbox:
@@ -262,13 +330,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions: {}
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: review
+          artifact-ids: ${{ needs.review.outputs.artifact }}
           path: review
       - name: Install the sandbox
         run: |
@@ -289,6 +359,7 @@ jobs:
           mkdir -p parts
           review/rustyard-registry sandbox review/review.json "$runs" parts/sandbox.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: part-sandbox
           path: parts/sandbox.json
@@ -304,7 +375,7 @@ jobs:
           if-no-files-found: ignore
 
   verdict:
-    needs: [review, source, sandbox]
+    needs: [review, source, inspect, sandbox]
     if: always() && needs.review.result == 'success' && needs.review.outputs.apps != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -315,16 +386,25 @@ jobs:
       merge: ${{ steps.merge.outputs.merge }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.review.outputs.previous == ''
+        if: needs.review.outputs.artifact != ''
         with:
-          name: review
+          artifact-ids: ${{ needs.review.outputs.artifact }}
           path: review
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.review.outputs.previous == ''
+        if: needs.source.outputs.artifact != ''
         with:
-          pattern: part-*
-          path: parts
-          merge-multiple: true
+          artifact-ids: ${{ needs.source.outputs.artifact }}
+          path: parts/source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.inspect.outputs.artifact != ''
+        with:
+          artifact-ids: ${{ needs.inspect.outputs.artifact }}
+          path: parts/inspect
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.sandbox.outputs.artifact != ''
+        with:
+          artifact-ids: ${{ needs.sandbox.outputs.artifact }}
+          path: parts/sandbox
       - name: Comment
         id: verdict
         env:
@@ -347,7 +427,7 @@ jobs:
           chmod +x review/rustyard-registry
           flag=()
           [ "$AUTO" = true ] && flag=(--auto)
-          review/rustyard-registry verdict review/review.json parts comment.md "${flag[@]}" | tee verdict.txt
+          review/rustyard-registry verdict review/review.json parts review/other-files.txt comment.md "${flag[@]}" | tee verdict.txt
           cat verdict.txt >> "$GITHUB_OUTPUT"
           [ -s comment.md ] || exit 0
           outcome=$(sed -n 's/^outcome=//p' verdict.txt)
@@ -400,13 +480,16 @@ jobs:
           steps.verdict.outputs.outcome != 'none' && steps.verdict.outputs.outcome != 'wait'
         env:
           OUTCOME: ${{ steps.verdict.outputs.outcome }}
+          ONLY_NEW: ${{ needs.review.outputs.only_new }}
         run: |
           clean=$(jq '[.[] | select(.check.name == "Source review") | .check.outcome] |
-            length > 0 and all(. == "pass" or . == "noted")' parts/source.json 2>/dev/null || echo false)
+            length > 0 and all(. == "pass" or . == "noted")' parts/source/source.json 2>/dev/null || echo false)
           if [ "$OUTCOME" = fail ]; then
             why="a check failed (❌)."
           elif [ "$clean" != true ]; then
             why="Claude's source review is not clean."
+          elif [ "$ONLY_NEW" != true ]; then
+            why="it changes more than new apps, so a maintainer merges it by hand."
           else
             echo "merge=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -455,8 +538,7 @@ jobs:
     steps:
       # A first-time contributor's workflow runs wait for a maintainer's
       # approval. A pull request that changes only registry data (only_new)
-      # runs main's workflows and code, so approving those is safe; any other
-      # waits for a maintainer to approve them.
+      # runs main's workflows and code, so approving those is safe.
       - name: Wait for CI
         id: wait
         env:
@@ -533,10 +615,10 @@ jobs:
           TITLE: ${{ github.event.pull_request.title }}
         run: |
           state=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json labels,isDraft,headRefOid \
-            --jq '[.isDraft, .headRefOid, ([.labels[].name] | index("hold") != null)] | @tsv')
-          IFS=$'\t' read -r draft head hold <<<"$state"
-          if [ "$draft" = true ] || [ "$hold" = true ] || [ "$head" != "$SHA" ]; then
-            echo "why=it changed, is a draft or is on hold." >> "$GITHUB_OUTPUT"
+            --jq '[.isDraft, .headRefOid, ([.labels[].name] | index("hold") != null, index("merge") != null)] | @tsv')
+          IFS=$'\t' read -r draft head hold wanted <<<"$state"
+          if [ "$draft" = true ] || [ "$hold" = true ] || [ "$head" != "$SHA" ] || [ "$wanted" != true ]; then
+            echo "why=it changed, is a draft, is on hold or lost the merge label." >> "$GITHUB_OUTPUT"
             exit 0
           fi
           gh pr merge "$PR" -R "$GITHUB_REPOSITORY" --squash --match-head-commit "$SHA" \

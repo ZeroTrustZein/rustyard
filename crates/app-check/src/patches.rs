@@ -37,7 +37,11 @@ enum Found {
 
 pub async fn check(src: &Path) -> Patches {
     let mut patches = Patches::default();
-    let found = find(src);
+    let own = own_dirs(src);
+    let found: Vec<Found> = find(src)
+        .into_iter()
+        .filter(|f| !matches!(f, Found::Copy { dir, .. } if own.iter().any(|o| o.starts_with(dir))))
+        .collect();
     if found.is_empty() {
         return patches;
     }
@@ -86,6 +90,103 @@ fn find(src: &Path) -> Vec<Found> {
         }
     }
     found
+}
+
+fn own_dirs(src: &Path) -> BTreeSet<PathBuf> {
+    let Some(root) = inside(src, ".") else {
+        return BTreeSet::new();
+    };
+    let members: Vec<String> = read_toml(&root.join("Cargo.toml"))
+        .and_then(|m| {
+            let listed = m.get("workspace")?.get("members")?.as_array()?;
+            Some(listed.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        })
+        .unwrap_or_default();
+    let mut left = vec![root.clone()];
+    left.extend(
+        crate::collect::walk(&root)
+            .files
+            .iter()
+            .filter(|f| f.file_name().is_some_and(|n| n == "Cargo.toml"))
+            .filter_map(|f| f.parent())
+            .filter(|dir| members.iter().any(|m| is_member(m, dir)))
+            .map(|dir| root.join(dir)),
+    );
+    let mut own = BTreeSet::new();
+    while let Some(dir) = left.pop() {
+        if !own.insert(dir.clone()) {
+            continue;
+        }
+        let mut paths = Vec::new();
+        if let Some(manifest) = read_toml(&dir.join("Cargo.toml")) {
+            dependency_paths(&manifest, &mut paths);
+        }
+        left.extend(
+            paths
+                .iter()
+                .filter_map(|p| dir.join(p).canonicalize().ok())
+                .filter(|d| d.starts_with(&root)),
+        );
+    }
+    own
+}
+
+fn dependency_paths(doc: &toml::Table, out: &mut Vec<String>) {
+    for (key, value) in doc {
+        let Some(table) = value.as_table() else { continue };
+        match key.as_str() {
+            "dependencies" | "dev-dependencies" | "build-dependencies" | "dev_dependencies" | "build_dependencies" => {
+                out.extend(
+                    table
+                        .values()
+                        .filter_map(|d| d.get("path")?.as_str().map(str::to_string)),
+                );
+            }
+            "workspace" => dependency_paths(table, out),
+            "target" => table
+                .values()
+                .filter_map(|t| t.as_table())
+                .for_each(|t| dependency_paths(t, out)),
+            _ => {}
+        }
+    }
+}
+
+fn is_member(pattern: &str, dir: &Path) -> bool {
+    fn parts(pattern: &[&str], dir: &[&str]) -> bool {
+        match (pattern.split_first(), dir.split_first()) {
+            (None, None) => true,
+            (Some((&"**", rest)), _) if parts(rest, dir) => true,
+            (Some((&"**", _)), Some((_, deeper))) => parts(pattern, deeper),
+            (Some((p, rest)), Some((d, deeper))) => part(p.as_bytes(), d.as_bytes()) && parts(rest, deeper),
+            _ => false,
+        }
+    }
+    fn part(pattern: &[u8], name: &[u8]) -> bool {
+        match (pattern.split_first(), name.split_first()) {
+            (None, None) => true,
+            (Some((b'*', rest)), _) if part(rest, name) => true,
+            (Some((b'*', _)), Some((_, later))) => part(pattern, later),
+            (Some((b'[', set)), Some((_, later))) => {
+                let after = set.iter().position(|b| *b == b']').map_or(set.len(), |i| i + 1);
+                part(&set[after..], later)
+            }
+            (Some((p, rest)), Some((n, later))) => (p == n || *p == b'?') && part(rest, later),
+            _ => false,
+        }
+    }
+    let dir = dir.to_string_lossy().replace('\\', "/");
+    let split = |s: &str| -> Vec<String> {
+        s.split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .map(str::to_string)
+            .collect()
+    };
+    let (pattern, dir) = (split(pattern), split(&dir));
+    parts(
+        &pattern.iter().map(String::as_str).collect::<Vec<_>>(),
+        &dir.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
 }
 
 fn replacements(src: &Path, doc: &toml::Table, file: &str, found: &mut Vec<Found>) {
@@ -267,9 +368,8 @@ fn has_symlink(dir: &Path) -> bool {
 }
 
 fn tree(dir: &Path) -> BTreeSet<String> {
-    let mut paths = Vec::new();
-    crate::collect::walk(dir, dir, &mut paths);
-    paths
+    crate::collect::walk(dir)
+        .files
         .into_iter()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .filter(|p| !PACKAGING.contains(&p.as_str()))
@@ -355,6 +455,78 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_apps_own_code_is_never_taken_for_a_copy() {
+        for (name, manifest, dir) in [
+            ("own-member", "[workspace]\nmembers = [\"crates/*\"]\n", "crates/core"),
+            ("own-root", "[package]\nname = \"tool\"\nversion = \"1.0.0\"\n", "."),
+            (
+                "own-parent",
+                "[workspace]\nmembers = [\"crates/core/sub\"]\n",
+                "crates/core",
+            ),
+            (
+                "own-path",
+                "[target.'cfg(unix)'.dependencies]\ncore = { path = \"crates/core\" }\n",
+                "crates/core",
+            ),
+        ] {
+            let manifest = format!("{manifest}[patch.crates-io]\ncore = {{ path = \"{dir}\" }}\n");
+            let package = "[package]\nname = \"core\"\n";
+            let src = repo(
+                name,
+                &[
+                    ("Cargo.toml", &manifest),
+                    ("crates/core/Cargo.toml", package),
+                    ("crates/core/sub/Cargo.toml", package),
+                ],
+            );
+            let p = check(&src).await;
+            assert!(p.dirs.is_empty() && p.unchecked.is_empty(), "{name}: {p:?}");
+            let _ = std::fs::remove_dir_all(src);
+        }
+    }
+
+    #[test]
+    fn a_copy_nothing_of_the_app_names_is_still_a_copy() {
+        let src = repo(
+            "vendored",
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"app\"]\n[patch.crates-io]\na = { path = \"vendor/a\" }\nb = { path = \"vendor/b\" }\n",
+                ),
+                (
+                    "app/Cargo.toml",
+                    "[package]\nname = \"app\"\n[dependencies]\na = \"1\"\n",
+                ),
+                (
+                    "vendor/a/Cargo.toml",
+                    "[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../b\" }\n",
+                ),
+                ("vendor/b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ],
+        );
+        let root = src.canonicalize().unwrap();
+        assert_eq!(own_dirs(&src), BTreeSet::from([root.clone(), root.join("app")]));
+        let _ = std::fs::remove_dir_all(src);
+    }
+
+    #[test]
+    fn workspace_members_match_as_cargo_matches_them() {
+        for (pattern, dir, matches) in [
+            ("crates/*", "crates/core", true),
+            ("./crates/core/", "crates/core", true),
+            ("crates/*", "crates/core/sub", false),
+            ("crates/**", "crates/core/sub", true),
+            ("cr?tes/co*e", "crates/core", true),
+            ("crates/[a-c]ore", "crates/core", true),
+            ("crates/co", "crates/core", false),
+        ] {
+            assert_eq!(is_member(pattern, Path::new(dir)), matches, "{pattern} {dir}");
+        }
     }
 
     #[test]

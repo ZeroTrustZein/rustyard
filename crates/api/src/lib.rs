@@ -6,7 +6,6 @@
 
 pub mod data;
 pub mod mcp;
-pub mod refresh;
 
 pub use rustyard_core;
 

@@ -1,0 +1,25 @@
+name = "Aurora"
+repository = "https://github.com/mollie2999/Aurora"
+description = "A native Steam client for Linux and Windows with a library, store, downloads, chat, Steam Cloud and Big Picture, drawn with egui instead of Chromium."
+category = "games"
+alternatives_to = [
+  { name = "steam", relation = "partial",
+    notes = "Installs and starts your Steam games, with the store, friends, text chat, Workshop, Steam Cloud and an overlay. Missing: Remote Play, game recording, voice calls and hosting broadcasts; payments and the trade inbox open Steam's website. Keep Steam installed on Linux, where Aurora uses its files for Proton and Steam's DRM, and use it for games with anti-cheat, where Aurora itself warns of failed launches, kicks or bans. It signs in to your Steam account but is not made or approved by Valve, which could restrict an account that uses it. Compared from the project's documentation, not by running it.",
+    compared_on = "linux",
+    checked = "2026-12-21" },
+]
+unofficial = "Steam"
+icon = "https://raw.githubusercontent.com/mollie2999/Aurora/HEAD/assets/icon-256.png"
+binaries = ["aurora"]
+gui = true
+keywords = ["game launcher", "proton", "steam deck", "valve"]
+
+[install.windows]
+type = "zip"
+asset_pattern = "Aurora-*-portable.zip"
+arches = ["x86_64"]
+
+[install.linux]
+type = "appimage"
+asset_pattern = "Aurora-*-x86_64.AppImage"
+arches = ["x86_64"]

@@ -51,6 +51,7 @@ pub fn lift_header(window: &Window, document: &Document) {
             frame.set(0);
             let lift = (window.scroll_y().unwrap_or(0.0) / 120.0).clamp(0.0, 1.0);
             let _ = header.style().set_property("--lift", &format!("{lift:.3}"));
+            let _ = header.toggle_attribute_with_force("data-at-top", lift == 0.0);
         }
     };
     lift();

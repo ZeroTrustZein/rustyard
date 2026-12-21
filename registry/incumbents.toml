@@ -2187,3 +2187,10 @@ commands = []
 id = "antigen"
 name = "Antigen"
 commands = []
+
+[[incumbent]]
+id = "steam"
+name = "Steam"
+maker = "Valve"
+commands = ["steam"]
+apps = ["Steam"]

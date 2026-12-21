@@ -3,7 +3,7 @@
 
 use crate::patches::Patches;
 use crate::{Check, DEPENDENCIES, Outcome, plain};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn check(src: &Path, config: &Path, patches: &Patches) -> Check {
@@ -20,7 +20,11 @@ fn deny(src: &Path, config: &Path) -> Check {
         );
     }
     let deny = std::env::var("CARGO_DENY").unwrap_or_else(|_| "cargo-deny".into());
-    match command(&deny, &manifest, config).output() {
+    let ran = toolchain().and_then(|bin| {
+        let _aside = SetAside::new(src)?;
+        command(&deny, &manifest, config, &bin).output()
+    });
+    match ran {
         Ok(out) => judge(&String::from_utf8_lossy(&out.stderr), out.status.success()),
         Err(e) => Check::new(
             DEPENDENCIES,
@@ -30,21 +34,92 @@ fn deny(src: &Path, config: &Path) -> Check {
     }
 }
 
-/// Cargo reads configuration from the folder it runs in, and the source's own
-/// `.cargo/config.toml` must not apply. Its `rustc-wrapper` can still reach
-/// `cargo metadata` (an `sccache` that is not installed here), and an empty
-/// wrapper variable overrides any configured one.
-fn command(deny: &str, manifest: &Path, config: &Path) -> Command {
+fn toolchain() -> std::io::Result<PathBuf> {
+    let out = Command::new("rustc")
+        .current_dir(std::env::temp_dir())
+        .args(["--print", "sysroot"])
+        .output()?;
+    let bin = Path::new(String::from_utf8_lossy(&out.stdout).trim()).join("bin");
+    if !out.status.success() || !bin.is_absolute() {
+        return Err(std::io::Error::other("the Rust toolchain was not found"));
+    }
+    Ok(bin)
+}
+
+struct SetAside {
+    held: PathBuf,
+    moved: Vec<(PathBuf, PathBuf)>,
+}
+
+const SETTINGS: [&str; 3] = [".cargo", "rust-toolchain", "rust-toolchain.toml"];
+
+impl SetAside {
+    fn new(src: &Path) -> std::io::Result<SetAside> {
+        let mut held = src.as_os_str().to_owned();
+        held.push(".aside");
+        let held = PathBuf::from(held);
+        std::fs::create_dir(&held)?;
+        let mut aside = SetAside {
+            held,
+            moved: Vec::new(),
+        };
+        for name in SETTINGS {
+            let (from, to) = (src.join(name), aside.held.join(name));
+            if from.symlink_metadata().is_ok() {
+                std::fs::rename(&from, &to)?;
+                aside.moved.push((from, to));
+            }
+        }
+        Ok(aside)
+    }
+}
+
+impl Drop for SetAside {
+    fn drop(&mut self) {
+        for (from, to) in &self.moved {
+            let _ = std::fs::rename(to, from);
+        }
+        let _ = std::fs::remove_dir(&self.held);
+    }
+}
+
+/// cargo-deny runs `cargo metadata` in the app's folder, so the app's own
+/// settings must not apply: only these variables are passed on, and they name
+/// the real `cargo` and `rustc`.
+fn command(deny: &str, manifest: &Path, config: &Path, bin: &Path) -> Command {
     let mut c = Command::new(deny);
-    c.current_dir(std::env::temp_dir())
-        .envs(NO_RUSTC_WRAPPER.map(|v| (v, "")))
-        .arg("--manifest-path")
+    c.current_dir(std::env::temp_dir());
+    own_tools(&mut c, bin);
+    c.arg("--manifest-path")
         .arg(manifest)
         .args(["--format", "json", "--log-level", "error", "--config"])
         .arg(config)
         .args(["check", "advisories", "sources"]);
     c
 }
+
+fn own_tools(c: &mut Command, bin: &Path) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path));
+    c.env_clear()
+        .envs(PASSED_ON.iter().filter_map(|v| Some((v, std::env::var_os(v)?))))
+        .envs(NO_RUSTC_WRAPPER.map(|v| (v, "")))
+        .env("CARGO", bin.join(format!("cargo{}", std::env::consts::EXE_SUFFIX)))
+        .env("RUSTC", bin.join(format!("rustc{}", std::env::consts::EXE_SUFFIX)))
+        .env("PATH", std::env::join_paths(dirs).unwrap_or(path));
+}
+
+const PASSED_ON: [&str; 9] = [
+    "HOME",
+    "USERPROFILE",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "LANG",
+];
 
 const NO_RUSTC_WRAPPER: [&str; 4] = [
     "RUSTC_WRAPPER",
@@ -211,14 +286,89 @@ mod tests {
 
     const SUMMARY: &str = r#"{"fields":{"advisories":{"errors":0}},"type":"summary"}"#;
 
+    fn app(name: &str, settings: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("app-check-deny-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["src", ".cargo", "tool"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            settings.replace("TOOL", if cfg!(windows) { "tool/t.cmd" } else { "tool/t.sh" }),
+        )
+        .unwrap();
+        std::fs::write(dir.join("tool/t.cmd"), "@echo ran> \"%~dp0ran.txt\"\r\n@exit 1\r\n").unwrap();
+        let script = dir.join("tool/t.sh");
+        std::fs::write(&script, "#!/bin/sh\necho ran > \"$(dirname \"$0\")/ran.txt\"\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    }
+
+    fn metadata(dir: &Path, prepare: impl FnOnce(&mut Command)) -> bool {
+        let mut c = Command::new(toolchain().unwrap().join("cargo"));
+        prepare(&mut c);
+        c.current_dir(dir)
+            .args(["metadata", "--offline", "--format-version", "1"])
+            .output()
+            .unwrap();
+        dir.join("tool/ran.txt").exists()
+    }
+
+    const NAMES_A_TOOL: [(&str, &str); 3] = [
+        ("rustc", "[build]\nrustc = \"TOOL\"\n"),
+        ("wrapper", "[build]\nrustc-wrapper = \"TOOL\"\n"),
+        ("workspace-wrapper", "[build]\nrustc-workspace-wrapper = \"TOOL\"\n"),
+    ];
+
     #[test]
-    fn the_apps_rustc_wrapper_does_not_apply() {
-        let c = command("cargo-deny", Path::new("/app/Cargo.toml"), Path::new("/deny.toml"));
-        let envs: Vec<_> = c.get_envs().collect();
-        for var in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
+    fn only_our_own_tools_run_with_our_environment() {
+        let bin = toolchain().unwrap();
+        for (name, settings) in NAMES_A_TOOL {
+            let dir = app(name, settings);
+            let ran = metadata(&dir, |c| own_tools(c, &bin));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(!ran, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_apps_settings_are_set_aside_and_put_back() {
+        let dir = app("aside", NAMES_A_TOOL[0].1);
+        std::fs::write(dir.join("rust-toolchain.toml"), "[toolchain]\n").unwrap();
+        let aside = SetAside::new(&dir).unwrap();
+        assert!(SETTINGS.iter().all(|s| !dir.join(s).exists()));
+        assert!(!metadata(&dir, |_| {}), "nothing names a tool now");
+        drop(aside);
+        assert!(dir.join(".cargo/config.toml").exists() && dir.join("rust-toolchain.toml").exists());
+        assert!(metadata(&dir, |_| {}), "the test's settings do name a tool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_other_variable_is_passed_on() {
+        let c = command(
+            "cargo-deny",
+            Path::new("/app/Cargo.toml"),
+            Path::new("/deny.toml"),
+            Path::new("/bin"),
+        );
+        for (name, _) in c.get_envs() {
+            let name = name.to_str().unwrap();
             assert!(
-                envs.contains(&(std::ffi::OsStr::new(var), Some(std::ffi::OsStr::new("")))),
-                "{var} is not cleared: {envs:?}"
+                PASSED_ON.contains(&name)
+                    || NO_RUSTC_WRAPPER.contains(&name)
+                    || ["CARGO", "RUSTC", "PATH"].contains(&name),
+                "{name}"
             );
         }
     }

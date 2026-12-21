@@ -124,10 +124,23 @@ code, pre, kbd { font-family: var(--mono); font-variant-ligatures: none; font-fe
 .top .theme-toggle { width: 36px; height: 36px; border: 0; border-radius: 999px; background: none; }
 .top .theme-toggle:hover { background: rgb(60 40 20 / 0.06); }
 :root[data-theme="dark"] .top .theme-toggle:hover { background: rgb(255 255 255 / 0.06); }
-.discord { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 999px; color: var(--muted); }
-.discord:hover { color: var(--ink); background: rgb(60 40 20 / 0.06); }
+.discord { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 999px; color: var(--ink); }
+.discord:hover { background: rgb(60 40 20 / 0.06); }
 :root[data-theme="dark"] .discord:hover { background: rgb(255 255 255 / 0.06); }
 .discord svg { width: 17px; height: 17px; fill: currentColor; }
+/* "new, come join", in pixels, until the page scrolls */
+@media (min-width: 901px) {
+  .discord { position: relative; }
+  .top[data-at-top] .discord::before, .top[data-at-top] .discord::after { content: ""; position: absolute; opacity: 0.8; }
+  .top[data-at-top] .discord::before {
+    top: 33px; left: -36px; width: 66px; height: 46px; background: var(--orange);
+    -webkit-mask: url("/art/discord-arrow.svg") 0 0 / 100% 100% no-repeat; mask: url("/art/discord-arrow.svg") 0 0 / 100% 100% no-repeat;
+  }
+  .top[data-at-top] .discord::after {
+    top: 62px; left: -164px; width: 122px; height: 20px; background: var(--ink);
+    -webkit-mask: url("/art/discord-note.svg") 0 0 / 100% 100% no-repeat; mask: url("/art/discord-note.svg") 0 0 / 100% 100% no-repeat;
+  }
+}
 .top .star-split { height: 36px; font-size: 14px; }
 .top .star-split .s { gap: 6px; padding: 0 4px 0 14px; }
 .top .star-split .n { padding: 0 14px 0 4px; border-left: 0; background: none; color: var(--muted); }
@@ -852,6 +865,9 @@ h2 > .px { width: 36px; height: 36px; margin-right: 12px; vertical-align: -9px; 
   .star-split:has(.n) .s { display: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
+  .top[data-at-top] .discord::after { animation: pixels-in 500ms steps(14) both; }
+  .top[data-at-top] .discord::before { animation: pixels-in 600ms steps(16) 450ms both; }
+  @keyframes pixels-in { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
   .card { transition: border-color 140ms ease-out, transform 200ms ease-out; }
   .card:hover { transform: translateY(-2px); }
   .button, .star-split, .chips button, .tiles button, .feats-button, .picked button, .feats-list label, .ranked a, .swap, .programs a, .stat, .seg label { transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out; }

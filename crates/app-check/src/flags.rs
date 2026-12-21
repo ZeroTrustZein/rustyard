@@ -96,11 +96,13 @@ const DECODE_AND_RUN: &[(&str, &[&str])] = &[
 ];
 
 pub fn check(src: &Path) -> Check {
-    let mut paths = Vec::new();
-    collect::walk(src, src, &mut paths);
+    let collect::Tree { files: paths, links } = collect::walk(src);
     let macro_dirs = collect::macro_dirs(src, &paths);
     let mut found = Vec::new();
-    let mut missed = Vec::new();
+    let mut missed: Vec<String> = collect::unread_links(src, &links, &macro_dirs)
+        .iter()
+        .map(|l| format!("`{}` (a link)", crate::plain(l)))
+        .collect();
     let mut read = 0;
     for rel in &paths {
         let Some(priority) = collect::priority(rel, &macro_dirs) else {
