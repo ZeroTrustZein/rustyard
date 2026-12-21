@@ -179,6 +179,19 @@ struct Offered {
     features: Vec<(String, usize)>,
 }
 
+/// The apps a category page lists, as positions in `index`'s app list, for
+/// everything the list depends on, kept between frames.
+struct Browsed {
+    index: std::sync::Weak<Index>,
+    category: Option<String>,
+    desktop_only: bool,
+    sort: Sort,
+    need: Vec<String>,
+    include_unknown: bool,
+    apps: Vec<usize>,
+    unknown: needs::Unknown,
+}
+
 /// The program a search hit replaces, and how closely.
 type Replaces = Option<(String, Relation)>;
 
@@ -304,6 +317,7 @@ struct Rustyard {
     query: String,
     searched: std::cell::RefCell<Option<Searched>>,
     offered: std::cell::RefCell<Option<Offered>>,
+    browsed: std::cell::RefCell<Option<Browsed>>,
     installed_query: String,
     /// The category Discover shows, or all.
     category: Option<String>,
@@ -1011,6 +1025,7 @@ impl Rustyard {
             query: String::new(),
             searched: std::cell::RefCell::new(None),
             offered: std::cell::RefCell::new(None),
+            browsed: std::cell::RefCell::new(None),
             installed_query: String::new(),
             category: None,
             system_dark: None,
