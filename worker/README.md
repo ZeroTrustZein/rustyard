@@ -36,7 +36,7 @@ While it has a copy, it answers from that and refreshes it after the response. T
 
 - Successful answers are `public, max-age=300, stale-if-error=0`: kept for five minutes and not used after that when the Worker fails. An answer can be five minutes behind the Worker's own copy of the index.
 - Everything else is `no-store`: errors, `429`, `503`, and all of `/mcp`. Cloudflare keeps a response with no `Cache-Control` for up to two hours, so `crates/api` puts `no-store` on every response that sets none.
-- The key is the path and query as written, not the host or scheme. An answer may depend on nothing else. One that starts to depend on a request header needs `Vary`.
+- The key is the path and query as written, not the host or scheme. Cloudflare adds the Worker version and a few headers that could rewrite a URL, such as `X-Forwarded-Host` and `Forwarded`. An answer may depend on nothing else. One that starts to depend on a request header needs `Vary`.
 - Each deploy starts with an empty cache.
 
 `wrangler dev` does not show whether caching works. On the deployed Worker, ask for the same URL twice and look for `Cf-Cache-Status: HIT`.
@@ -44,7 +44,7 @@ While it has a copy, it answers from that and refreshes it after the response. T
 ## Privacy and limits
 
 - No query, path or request body is logged. `observability` is off in `wrangler.jsonc`, so there are no Workers Logs or traces. Errors are logged without the request.
-- Cloudflare's cache does keep successful `GET` answers for five minutes, stored under the path and query, so a search and its answer are held there for that time. Clients that ask for the same URL get the same stored answer. The key has no address or other client details. Requests to `/mcp` are never stored.
+- Cloudflare's cache does keep successful `GET` answers for five minutes, stored under the path and query, so a search and its answer are held there for that time. Clients that ask for the same URL get the same stored answer. The client's address is not part of the key, unless the client or its proxy sends one in a `Forwarded` header, which Cloudflare includes. Requests to `/mcp` are never stored.
 - 60 requests a minute per IPv4 address or IPv6 /64 (`CF-Connecting-IP`), through the Workers Rate Limiting binding. Over the limit: `429` with `Retry-After: 60`. The limiter runs in the Worker, so answers from the cache are not counted or limited.
 - MCP takes one message per request, up to 64 KB. JSON-RPC batches get a `400`: MCP 2025-06-18 dropped them, and they would let one request run many tool calls.
 - Queries, program names and categories are capped at 200 characters.
