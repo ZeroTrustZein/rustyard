@@ -389,6 +389,11 @@ pub(crate) mod tests {
         Client::builder().no_proxy().timeout(timeout).build().unwrap()
     }
 
+    /// [`download`] from the local test server.
+    pub(crate) fn download_here(url: &str, dest: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<String> {
+        download_with(&test_client(), url, dest, Duration::ZERO, progress)
+    }
+
     fn fetch(url: &str) -> (Result<String>, Vec<u8>) {
         fetch_with(&test_client(), url)
     }
