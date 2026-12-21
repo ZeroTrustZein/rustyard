@@ -41,6 +41,7 @@ impl Step {
             Progress::Verify => Step::Verify,
             Progress::Extract | Progress::Install => Step::Install,
             Progress::Run(_) => Step::Run,
+            Progress::Failed(why) => Step::Failed(why),
             // What a package manager prints does not change the step.
             Progress::Output(_) => return None,
         })
@@ -334,13 +335,15 @@ mod tests {
     }
 
     #[test]
-    fn a_download_of_unknown_size_says_when_it_is_done() {
+    fn a_download_says_at_once_when_it_is_done_or_failed() {
         let mut last = None;
         let mut step = |done, total| Step::from_progress(Progress::Download { done, total }, &mut last);
         assert_eq!(step(10, 0), Some(Step::Download(None)));
         assert_eq!(step(20, 0), None);
         assert_eq!(step(20, 20), Some(Step::Download(Some(1.0))));
         assert_eq!(step(20, 20), None);
+        let failed = Step::from_progress(Progress::Failed("no".into()), &mut last);
+        assert_eq!(failed, Some(Step::Failed("no".into())));
     }
 
     #[test]

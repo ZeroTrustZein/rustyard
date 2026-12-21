@@ -28,7 +28,8 @@ pub fn fetch_ahead<R: FnMut(Progress)>(
         &wanted,
         |i| {
             let mut report = report(i);
-            let download = fetch(plans[i], paths, &mut report)?;
+            let download =
+                fetch(plans[i], paths, &mut report).inspect_err(|e| report(Progress::Failed(e.to_string())))?;
             if let Some(size) = download.as_ref().and_then(|d| fs::metadata(&d.file).ok()) {
                 let size = size.len();
                 report(Progress::Download {
@@ -94,7 +95,7 @@ mod tests {
     use super::*;
     use crate::archive::tests::temp_dir;
     use crate::manifest::Manifest;
-    use crate::net::tests::{Reply, download_here, reply, serve};
+    use crate::net::tests::{Reply, download_here, serve};
     use crate::platform::Arch;
     use crate::registry::Meta;
     use std::io::Write;
@@ -201,7 +202,7 @@ mod tests {
         let host = Host::with_managers(PLATFORM, Vec::new());
         let replies = [
             sends("one"),
-            reply("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+            net::tests::reply("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
             sends("tampered"),
             sends("four"),
             sends("newer"),
@@ -239,6 +240,33 @@ mod tests {
         assert_eq!(results[3], (Ok(()), Some("four".into())));
         assert_eq!(results[4], (Ok(()), Some("newer".into())));
         assert_eq!(staged(&paths), 0, "nothing is left in staging");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_failed_download_is_reported_before_its_turn() {
+        let dir = temp_dir("ahead-failed");
+        let paths = Paths::under(dir.clone());
+        let refused = ["one", "two"].map(|id| plan_of(id, "http://127.0.0.1/file", id));
+        let (tx, rx) = mpsc::channel();
+        let mut placed = Vec::new();
+        fetch_ahead(
+            &refused.each_ref(),
+            &paths,
+            |i| {
+                let tx = tx.clone();
+                move |p| drop(tx.send((i, p)))
+            },
+            |i, download| {
+                if i == 0 {
+                    let mut said = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(10)).ok());
+                    assert!(said.any(|(row, p)| row == 1 && matches!(p, Progress::Failed(_))));
+                }
+                placed.push((i, download.is_ok()));
+            },
+        );
+        assert_eq!(placed, [(0, false), (1, false)]);
+        assert_eq!(staged(&paths), 0);
         fs::remove_dir_all(dir).ok();
     }
 

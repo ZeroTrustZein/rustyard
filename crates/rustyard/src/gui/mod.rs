@@ -510,6 +510,7 @@ fn progress_label(busy: &str, progress: Option<&Progress>) -> String {
         Some(Progress::Verify) => "Verifying…".into(),
         Some(Progress::Extract) => "Unpacking…".into(),
         Some(Progress::Install) => "Installing…".into(),
+        Some(Progress::Failed(_)) => "Failed".into(),
         Some(Progress::Run(_) | Progress::Output(_)) | None => busy.into(),
     }
 }

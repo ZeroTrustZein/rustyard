@@ -66,6 +66,8 @@ pub enum Progress {
     Run(String),
     /// What the command started by `Run` has printed so far.
     Output(crate::console::Output),
+    /// The download of [`fetch_ahead`] failed, before its turn to be placed.
+    Failed(String),
 }
 
 /// Removes the staging directory however the install ends.

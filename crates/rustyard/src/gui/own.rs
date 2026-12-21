@@ -58,7 +58,7 @@ impl OwnRun {
             o.fraction = None;
         };
         match p {
-            None => {}
+            None | Some(Progress::Failed(_)) => {}
             Some(Progress::Run(cmd)) => self.command = Some(cmd),
             Some(Progress::Output(out)) => self.output = out,
             Some(Progress::Download { done, total }) => {

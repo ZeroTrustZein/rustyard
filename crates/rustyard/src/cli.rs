@@ -466,7 +466,7 @@ fn progress(p: Progress) {
         Progress::Install => eprintln!("  installing"),
         Progress::Run(cmd) => eprintln!("  running: {cmd}"),
         // The command shares the terminal and prints there itself.
-        Progress::Output(_) => {}
+        Progress::Output(_) | Progress::Failed(_) => {}
     }
 }
 
@@ -1560,7 +1560,6 @@ pub(crate) mod tests {
     use super::*;
     use rustyard_core::registry::bundled;
 
-    /// `install::remove` runs no uninstaller for `Method::Assisted`.
     #[test]
     fn downloads_that_run_together_share_one_line_that_ends_before_an_install() {
         let plan = |size| Plan {
@@ -1597,6 +1596,7 @@ pub(crate) mod tests {
         assert_eq!(Meter::new(&[&a, &plan(0)]).total, 0);
     }
 
+    /// `install::remove` runs no uninstaller for `Method::Assisted`.
     #[test]
     fn the_help_says_which_apps_self_uninstall_leaves() {
         use clap::CommandFactory;
