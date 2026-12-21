@@ -1112,10 +1112,13 @@ impl Rustyard {
         self.dark().map(style::theme)
     }
 
-    /// Load the index's logos that are not loaded or loading yet.
+    /// Load the index's logos that are not loaded or loading yet, the most
+    /// popular apps' first, as Discover lists them.
     fn load_icons(&mut self) -> Task<Message> {
+        let mut apps: Vec<&App> = self.index.apps.iter().collect();
+        apps.sort_by_key(|a| std::cmp::Reverse(a.meta.stars));
         let mut urls = Vec::new();
-        for url in self.index.apps.iter().filter_map(|a| a.meta.icon.as_ref()) {
+        for url in apps.into_iter().filter_map(|a| a.meta.icon.as_ref()) {
             if !self.icons.contains_key(url) {
                 self.icons.insert(url.clone(), None);
                 urls.push(url.clone());
@@ -1125,7 +1128,20 @@ impl Rustyard {
             return Task::none();
         }
         let paths = self.paths.clone();
-        work(move || icons::load(&paths, &urls), Message::Icons)
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        std::thread::spawn(move || {
+            icons::load(&paths, &urls, |batch| {
+                let _ = tx.unbounded_send(batch);
+            });
+        });
+        Task::run(rx, Message::Icons)
+    }
+
+    /// Clean the logo cache after a new index, which must be a downloaded one.
+    fn remove_unused_icons(&self) -> Task<Message> {
+        let urls: Vec<String> = self.index.apps.iter().filter_map(|a| a.meta.icon.clone()).collect();
+        let paths = self.paths.clone();
+        work(move || icons::remove_unused(&paths, &urls), |()| Message::Dismiss).discard()
     }
 
     /// An app's logo on paper with a hairline around it, as in lists.
@@ -1542,7 +1558,11 @@ mod tests {
         app.icons.clear();
         let index = (*app.index).clone();
         let task = app.update(Message::Synced(Ok(Some(index))));
-        assert_eq!(task.units(), before + 1, "logos and a new plan for the open page");
+        assert_eq!(
+            task.units(),
+            before + 2,
+            "logos, their cleanup and a new plan for the open page"
+        );
     }
 
     fn press(c: &str, modifiers: iced::keyboard::Modifiers) -> iced::keyboard::Event {

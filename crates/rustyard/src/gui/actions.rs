@@ -712,7 +712,13 @@ impl Rustyard {
                         self.sync_status = "updated".into();
                         self.auto_updated = true;
                         let open = self.detail.clone().map_or_else(Task::none, |id| self.plan(id));
-                        return Task::batch([self.load_icons(), self.auto_update_all(), open, self.ask_homebrew()]);
+                        return Task::batch([
+                            self.load_icons(),
+                            self.remove_unused_icons(),
+                            self.auto_update_all(),
+                            open,
+                            self.ask_homebrew(),
+                        ]);
                     }
                     Ok(None) => {
                         self.sync_status = "up to date".into();
