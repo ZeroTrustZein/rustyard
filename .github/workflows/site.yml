@@ -7,7 +7,7 @@ on:
     branches: [main]
   push:
     branches: [main]
-    paths: ["site/**", "crates/core/src/bin/rustyard-site.rs", "docs/assets/hero.gif", "docs/assets/hero.png", "crates/rustyard/assets/logo-*.png", "crates/site-web/**", "crates/xtask/src/site_web.rs", "Cargo.lock", ".github/workflows/site.yml"]
+    paths: ["site/**", "crates/core/src/bin/rustyard-site.rs", "crates/core/src/bin/rustyard-site/**", "docs/assets/hero.gif", "docs/assets/hero.png", "crates/rustyard/assets/logo-*.png", "crates/site-web/**", "crates/xtask/src/site_web.rs", "Cargo.lock", ".github/workflows/site.yml"]
   schedule:
     - cron: "41 * * * *"
   workflow_dispatch:
