@@ -181,7 +181,7 @@ impl Results {
 fn is_timestamp(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 20
-        && crate::policy::is_date(&s[..10])
+        && s.get(..10).is_some_and(crate::policy::is_date)
         && b[10] == b'T'
         && b[19] == b'Z'
         && b[11..19]
@@ -365,6 +365,19 @@ mod tests {
         let r = bad.apps.remove("tool").unwrap();
         bad.apps.insert("../tool".into(), r);
         assert!(Results::parse(serde_json::to_string(&bad).unwrap().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_test_time_with_a_split_multibyte_character_is_rejected() {
+        let mut ok = Results::new();
+        ok.record("tool", report(LINUX, "v1", Outcome::Starts));
+        let json = serde_json::to_string(&ok)
+            .unwrap()
+            .replace("2026-12-18T10:00:00Z", "2026-12-1é10:00:00Z");
+        assert!(
+            Results::parse(json.as_bytes()).is_err(),
+            "a malformed test time is refused, not a panic"
+        );
     }
 
     #[test]
