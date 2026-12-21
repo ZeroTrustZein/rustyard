@@ -469,12 +469,13 @@ fn work<T: Send + 'static>(
 
 /// Passes progress of `id` on as messages: a new phase at once, download
 /// bytes at most ten times a second, so a fast download does not redraw the
-/// window for every chunk.
+/// window for every chunk. The last bytes always count, as a finished download
+/// can wait for other apps.
 fn throttled(id: &str, send: impl Fn(Message)) -> impl FnMut(Progress) {
     let id = id.to_string();
     let mut last: Option<Instant> = None;
     move |p| {
-        let bytes = matches!(p, Progress::Download { .. });
+        let bytes = matches!(p, Progress::Download { done, total } if done != total);
         if bytes && last.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
             return;
         }
@@ -487,6 +488,7 @@ fn throttled(id: &str, send: impl Fn(Message)) -> impl FnMut(Progress) {
 fn progress_label(busy: &str, progress: Option<&Progress>) -> String {
     let mb = |b: u64| b as f64 / 1e6;
     match progress {
+        Some(Progress::Download { done, total }) if *total > 0 && done == total => "Downloaded".into(),
         Some(Progress::Download { done, total }) if *total > 0 => {
             format!("Downloading {:.1} / {:.1} MB", mb(*done), mb(*total))
         }
@@ -1670,6 +1672,22 @@ mod tests {
         );
         let _ = app.update(Message::Category(None));
         assert!(index.apps.iter().all(|a| app.in_category(a)));
+    }
+
+    #[test]
+    fn a_card_shows_the_last_bytes_of_a_download_that_waits() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut card = throttled("eza", |m| {
+            if let Message::Progress(id, p) = m {
+                sent.borrow_mut().push((id, progress_label("Updating…", Some(&p))));
+            }
+        });
+        for done in [1_000_000, 1_500_000, 2_000_000] {
+            card(Progress::Download { done, total: 2_000_000 });
+        }
+        let labels: Vec<_> = sent.borrow().iter().map(|(_, l)| l.clone()).collect();
+        assert_eq!(labels, ["Downloading 1.0 / 2.0 MB", "Downloaded"]);
+        assert!(sent.borrow().iter().all(|(id, _)| id == "eza"));
     }
 
     #[test]
