@@ -1,0 +1,8 @@
+[
+  {
+    "type": 2,
+    "key": "merged_pull_requests",
+    "name": "Merged pull requests",
+    "description": "or more pull requests merged into Rustyard"
+  }
+]

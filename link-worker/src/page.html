@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{title} | Rustyard</title>
+<style>
+:root {{ color-scheme: light dark; --page: #f7f1e8; --ink: #1f1e1d; --body: #4a4945; --link: #b83c0a; }}
+@media (prefers-color-scheme: dark) {{ :root {{ --page: #1f1e1d; --ink: #f2efe8; --body: #d6d2ca; --link: #ff8a4c; }} }}
+body {{ min-height: 100vh; margin: 0; display: grid; place-items: center; background: var(--page); color: var(--body); font: 17px/1.55 system-ui, sans-serif; }}
+main {{ max-width: 30rem; padding: 32px; }}
+h1 {{ margin: 0 0 12px; color: var(--ink); font-size: 28px; line-height: 1.2; }}
+a {{ color: var(--link); }}
+</style>
+<main>
+<h1>{title}</h1>
+<p>{text}</p>
+{link}
+</main>
+</html>

@@ -12,6 +12,7 @@ Details for working on Rustyard's code. Start with [CONTRIBUTING.md](../CONTRIBU
 | `crates/site-web` | Everything rustyard.store runs in the browser (search, filters, theme, downloads), compiled to WebAssembly |
 | `crates/xtask` | Project tasks, below |
 | `worker` | The Cloudflare Worker around `crates/api` ([worker/README.md](../worker/README.md)) |
+| `link-worker` | The Cloudflare Worker that gives contributors their Discord role ([link-worker/README.md](../link-worker/README.md)) |
 | `registry` | App manifests, the programs they replace, and pulled releases |
 | `site` | rustyard.store's stylesheet, pictures, fonts and the OpenAPI file |
 | `packaging` | The AUR package and the `.deb` and `.rpm` builds ([packaging/README.md](../packaging/README.md)) |

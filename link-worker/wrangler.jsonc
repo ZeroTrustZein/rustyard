@@ -1,0 +1,26 @@
+// Setup and deploy: README.md. CI deploys on main.
+{
+  "name": "rustyard-link",
+  "main": "build/index.js",
+  "compatibility_date": "2026-12-16",
+  // CI builds first and sets RUSTYARD_PREBUILT, so the deploy step (which
+  // holds the token) runs no build scripts.
+  "build": {
+    "command": "[ -n \"$RUSTYARD_PREBUILT\" ] || (cargo install -q worker-build@0.9.0 && worker-build --release)"
+  },
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "link.rustyard.store", "custom_domain": true }],
+  "vars": {
+    "PUBLIC_URL": "https://link.rustyard.store",
+    "DISCORD_URL": "https://discord.com",
+    "GITHUB_API_URL": "https://api.github.com",
+    // The Discord application's public ID.
+    "DISCORD_CLIENT_ID": "1584715498598174874"
+  },
+  "ratelimits": [
+    { "name": "RATE_LIMITER", "namespace_id": "1002", "simple": { "limit": 20, "period": 60 } }
+  ],
+  // No request logs: the callback address carries a login code.
+  "observability": { "enabled": false }
+}
