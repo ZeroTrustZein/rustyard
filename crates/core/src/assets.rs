@@ -202,6 +202,9 @@ pub fn classify(name: &str) -> Traits {
     let n = name.to_lowercase();
     let toks: Vec<&str> = tokens(&n).collect();
     let has = |t: &str| toks.contains(&t);
+    // `AppleSilicon` and `appleM1` are glued names, while `pineapple` is a
+    // project name that happens to end in apple.
+    let apple = toks.iter().any(|t| t.starts_with("apple"));
     let format = Format::detect(&n);
 
     let excluded = format.is_none()
@@ -233,7 +236,7 @@ pub fn classify(name: &str) -> Traits {
             .any(|t| has(t))
     {
         Some(Os::Windows)
-    } else if n.contains("darwin") || n.contains("macos") || n.contains("apple") || has("osx") || has("mac") {
+    } else if n.contains("darwin") || n.contains("macos") || apple || has("osx") || has("mac") {
         Some(Os::Macos)
     } else if is_android(&n) {
         None
@@ -653,6 +656,40 @@ mod tests {
         // No Intel macOS or ARM Linux build: refuse rather than guess.
         assert_eq!(pick(&SPEC, Os::Macos, Arch::X86_64), None);
         assert_eq!(pick(&SPEC, Os::Linux, Arch::Aarch64), None);
+    }
+
+    #[test]
+    fn apple_is_only_macos_as_its_own_token() {
+        let names = [
+            "pineapple-1.2.3-x86_64-unknown-linux-gnu.tar.gz",
+            "pineapple-1.2.3-aarch64-apple-darwin.tar.gz",
+            "pineapple-1.2.3-apple-silicon.tar.gz",
+        ];
+        assert_eq!(classify(names[0]).os, Some(Os::Linux));
+        assert_eq!(classify(names[1]).os, Some(Os::Macos));
+        assert_eq!(classify(names[2]).os, Some(Os::Macos));
+        assert_eq!(pick(&names, Os::Linux, Arch::X86_64).unwrap(), names[0]);
+    }
+
+    #[test]
+    fn apple_hyphen_underscore_and_glued_forms_are_macos() {
+        for name in [
+            "tool-1.0-apple-silicon.tar.gz",
+            "tool-1.0-apple_silicon.tar.gz",
+            "tool-1.0-AppleSilicon.tar.gz",
+            "tool-1.0-applesilicon.tar.gz",
+            "tool-1.0-appleM1.tar.gz",
+            "tool-1.0-apple_m1.tar.gz",
+        ] {
+            assert_eq!(classify(name).os, Some(Os::Macos), "{name}");
+        }
+        for name in [
+            "pineapple-1.0-x86_64-unknown-linux-gnu.tar.gz",
+            "crabapple-1.0-x86_64-unknown-linux-gnu.tar.gz",
+            "pineapple_silicon-1.0-x86_64-unknown-linux-gnu.tar.gz",
+        ] {
+            assert_eq!(classify(name).os, Some(Os::Linux), "{name}");
+        }
     }
 
     #[test]
