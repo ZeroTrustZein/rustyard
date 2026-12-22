@@ -1,5 +1,6 @@
 //! Registry values as words for a page: escaped, counted, dated and named.
 
+use rustyard_core::features::is_day;
 use rustyard_core::manifest::Kind;
 use rustyard_core::platform::Os;
 use rustyard_core::registry::App;
@@ -34,9 +35,13 @@ pub(super) fn short_date(date: &str) -> Option<String> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let year: u32 = date.get(..4)?.parse().ok()?;
-    let month: usize = date.get(5..7)?.parse().ok()?;
-    let day: u32 = date.get(8..10)?.parse().ok()?;
+    let stamp = date.get(..10)?;
+    if !is_day(stamp) {
+        return None;
+    }
+    let year: u32 = stamp.get(..4)?.parse().ok()?;
+    let month: usize = stamp.get(5..7)?.parse().ok()?;
+    let day: u32 = stamp.get(8..10)?.parse().ok()?;
     Some(format!("{} {day}, {year}", MONTHS.get(month.checked_sub(1)?)?))
 }
 
@@ -167,6 +172,18 @@ mod tests {
         );
         assert_eq!(with_date("Checked soon.", Some("soon")), "Checked soon.");
         assert_eq!(with_date("Not checked.", None), "Not checked.");
+    }
+
+    #[test]
+    fn impossible_dates_are_not_shown() {
+        assert_eq!(short_date("2026-02-29"), None);
+        assert_eq!(short_date("2026-02-30"), None);
+        assert_eq!(short_date("2026-04-31"), None);
+        assert_eq!(short_date("2024-02-29").as_deref(), Some("Feb 29, 2024"));
+        assert_eq!(
+            with_date("Checked 2026-02-30.", Some("2026-02-30")),
+            "Checked 2026-02-30."
+        );
     }
 
     #[test]

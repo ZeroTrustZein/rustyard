@@ -222,15 +222,7 @@ fn is_sha256(s: &str) -> bool {
 }
 
 pub(crate) fn is_date(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
-        && matches!(s[5..7].parse::<u8>(), Ok(1..=12))
-        && matches!(s[8..10].parse::<u8>(), Ok(1..=31))
+    crate::features::is_day(s)
 }
 
 /// RFC 3339 UTC timestamp (`2026-12-17T08:30:00Z`) for seconds since the Unix epoch.
@@ -329,6 +321,23 @@ sha256 = ["E034F8994ECCCA1069D13658EE51D899A9280AD0B2C4DB1416A69BB025390BE1"]
         let p = Policy::parse("# nothing blocked\n").unwrap();
         assert_eq!(p, Policy::default());
         assert!(p.validate(&[]).is_empty());
+    }
+
+    #[test]
+    fn an_impossible_date_is_refused() {
+        let p = Policy::parse(
+            r#"
+[[block]]
+app = "foo"
+reason = "Malware."
+date = "2026-02-30"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            p.validate(&["foo"]),
+            ["block `foo`: `date` must be YYYY-MM-DD, not `2026-02-30`"]
+        );
     }
 
     #[test]
