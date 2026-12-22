@@ -25,9 +25,11 @@ fn parse(tag: &str) -> Option<Parsed> {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().unwrap_or(u64::MAX))
         .collect();
-    let suffix = rest[end..].trim_start_matches(['-', '+', '_']);
-    // Build metadata ("+build") is not a pre-release.
-    let pre = if suffix.is_empty() || rest[end..].starts_with('+') {
+    // Build metadata ("+build") is not part of the version and is dropped
+    // before reading the pre-release.
+    let suffix = rest[end..].split('+').next().unwrap_or("");
+    let suffix = suffix.trim_start_matches(['-', '_']);
+    let pre = if suffix.is_empty() {
         None
     } else {
         Some(suffix.to_lowercase())
@@ -122,6 +124,16 @@ mod tests {
         assert!(is_newer("1.0.0-alpha.beta", "1.0.0-alpha.1"));
         assert!(is_newer("1.0.0-beta.11", "1.0.0-beta.2"));
         assert!(is_newer("1.0.0-rc.1", "1.0.0-beta.11"));
+    }
+
+    #[test]
+    fn build_metadata_is_ignored() {
+        assert_eq!(compare("1.0.0+build5", "1.0.0"), Ordering::Equal);
+        assert!(!is_newer("1.0.0", "1.0.0+build5"));
+        assert_eq!(compare("1.0.0+build-5", "1.0.0"), Ordering::Equal);
+        assert!(!is_newer("1.0.0", "1.0.0+build-5"));
+        assert_eq!(compare("1.0.0-rc.1+build5", "1.0.0-rc.1"), Ordering::Equal);
+        assert!(is_newer("1.0.0-rc.2", "1.0.0-rc.1+build5"));
     }
 
     #[test]
