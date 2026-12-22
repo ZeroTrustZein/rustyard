@@ -10,10 +10,10 @@ name: Registry
 # workflow so site changes do not use up the hourly API limit.
 on:
   pull_request:
-    paths: ["registry/**", "crates/core/**", "!crates/core/src/bin/rustyard-site.rs"]
+    paths: ["registry/**", "crates/core/**", "!crates/core/src/bin/rustyard-site.rs", "!crates/core/src/bin/rustyard-site/**"]
   push:
     branches: [main]
-    paths: ["registry/**", "crates/core/**", "!crates/core/src/bin/rustyard-site.rs"]
+    paths: ["registry/**", "crates/core/**", "!crates/core/src/bin/rustyard-site.rs", "!crates/core/src/bin/rustyard-site/**"]
   schedule:
     - cron: "17 4 * * *"
   # release.yml starts this after publishing: the index is what tells installed
@@ -69,7 +69,7 @@ jobs:
           # requests an hour, so a few pushes would use them all up. A change
           # to the lookup code is tried on a sample of real applications
           # instead; the rest come from the published index.
-          if grep '^crates/core/' <<<"$changed" | grep -qv '^crates/core/src/bin/rustyard-site\.rs$'; then
+          if grep '^crates/core/' <<<"$changed" | grep -qvE '^crates/core/src/bin/rustyard-site(\.rs$|/)'; then
             echo "crates/core changed: looking up 40 applications and the changed manifests."
             gh release download registry -p index.json -O previous.json || rm -f previous.json
             cargo run -q -p rustyard-core --bin rustyard-registry -- build registry index.json \

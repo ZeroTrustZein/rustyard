@@ -11,6 +11,9 @@
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "api.rustyard.store", "custom_domain": true }],
+  // Cloudflare answers repeated GETs without running the Worker. What it may
+  // keep and for how long is the cache-control in crates/api.
+  "cache": { "enabled": true },
   "vars": {
     // index.json and the other public files, built by the Site workflow.
     "DATA_URL": "https://rustyard.store/api/v1"

@@ -179,6 +179,19 @@ struct Offered {
     features: Vec<(String, usize)>,
 }
 
+/// The apps a category page lists, as positions in `index`'s app list, for
+/// everything the list depends on, kept between frames.
+struct Browsed {
+    index: std::sync::Weak<Index>,
+    category: Option<String>,
+    desktop_only: bool,
+    sort: Sort,
+    need: Vec<String>,
+    include_unknown: bool,
+    apps: Vec<usize>,
+    unknown: needs::Unknown,
+}
+
 /// The program a search hit replaces, and how closely.
 type Replaces = Option<(String, Relation)>;
 
@@ -304,6 +317,7 @@ struct Rustyard {
     query: String,
     searched: std::cell::RefCell<Option<Searched>>,
     offered: std::cell::RefCell<Option<Offered>>,
+    browsed: std::cell::RefCell<Option<Browsed>>,
     installed_query: String,
     /// The category Discover shows, or all.
     category: Option<String>,
@@ -469,12 +483,13 @@ fn work<T: Send + 'static>(
 
 /// Passes progress of `id` on as messages: a new phase at once, download
 /// bytes at most ten times a second, so a fast download does not redraw the
-/// window for every chunk.
+/// window for every chunk. The last bytes always count, as a finished download
+/// can wait for other apps.
 fn throttled(id: &str, send: impl Fn(Message)) -> impl FnMut(Progress) {
     let id = id.to_string();
     let mut last: Option<Instant> = None;
     move |p| {
-        let bytes = matches!(p, Progress::Download { .. });
+        let bytes = matches!(p, Progress::Download { done, total } if done != total);
         if bytes && last.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
             return;
         }
@@ -487,6 +502,7 @@ fn throttled(id: &str, send: impl Fn(Message)) -> impl FnMut(Progress) {
 fn progress_label(busy: &str, progress: Option<&Progress>) -> String {
     let mb = |b: u64| b as f64 / 1e6;
     match progress {
+        Some(Progress::Download { done, total }) if *total > 0 && done == total => "Downloaded".into(),
         Some(Progress::Download { done, total }) if *total > 0 => {
             format!("Downloading {:.1} / {:.1} MB", mb(*done), mb(*total))
         }
@@ -494,6 +510,7 @@ fn progress_label(busy: &str, progress: Option<&Progress>) -> String {
         Some(Progress::Verify) => "Verifying…".into(),
         Some(Progress::Extract) => "Unpacking…".into(),
         Some(Progress::Install) => "Installing…".into(),
+        Some(Progress::Failed(_)) => "Failed".into(),
         Some(Progress::Run(_) | Progress::Output(_)) | None => busy.into(),
     }
 }
@@ -972,7 +989,7 @@ impl Rustyard {
         std::thread::spawn(move || {
             managers.managers();
         });
-        let index = Arc::new(registry::load(&paths));
+        let index = Arc::new(registry::load(&paths, &config.registry_url));
         let receipts = receipts::load_all(&paths);
         let pending = install::updates(&index, &receipts);
         let own = cfg!(windows).then(|| start_menu::own_state(&paths));
@@ -1009,6 +1026,7 @@ impl Rustyard {
             query: String::new(),
             searched: std::cell::RefCell::new(None),
             offered: std::cell::RefCell::new(None),
+            browsed: std::cell::RefCell::new(None),
             installed_query: String::new(),
             category: None,
             system_dark: None,
@@ -1112,10 +1130,13 @@ impl Rustyard {
         self.dark().map(style::theme)
     }
 
-    /// Load the index's logos that are not loaded or loading yet.
+    /// Load the index's logos that are not loaded or loading yet, the most
+    /// popular apps' first, as Discover lists them.
     fn load_icons(&mut self) -> Task<Message> {
+        let mut apps: Vec<&App> = self.index.apps.iter().collect();
+        apps.sort_by_key(|a| std::cmp::Reverse(a.meta.stars));
         let mut urls = Vec::new();
-        for url in self.index.apps.iter().filter_map(|a| a.meta.icon.as_ref()) {
+        for url in apps.into_iter().filter_map(|a| a.meta.icon.as_ref()) {
             if !self.icons.contains_key(url) {
                 self.icons.insert(url.clone(), None);
                 urls.push(url.clone());
@@ -1125,7 +1146,20 @@ impl Rustyard {
             return Task::none();
         }
         let paths = self.paths.clone();
-        work(move || icons::load(&paths, &urls), Message::Icons)
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        std::thread::spawn(move || {
+            icons::load(&paths, &urls, |batch| {
+                let _ = tx.unbounded_send(batch);
+            });
+        });
+        Task::run(rx, Message::Icons)
+    }
+
+    /// Clean the logo cache after a new index, which must be a downloaded one.
+    fn remove_unused_icons(&self) -> Task<Message> {
+        let urls: Vec<String> = self.index.apps.iter().filter_map(|a| a.meta.icon.clone()).collect();
+        let paths = self.paths.clone();
+        work(move || icons::remove_unused(&paths, &urls), |()| Message::Dismiss).discard()
     }
 
     /// An app's logo on paper with a hairline around it, as in lists.
@@ -1542,7 +1576,11 @@ mod tests {
         app.icons.clear();
         let index = (*app.index).clone();
         let task = app.update(Message::Synced(Ok(Some(index))));
-        assert_eq!(task.units(), before + 1, "logos and a new plan for the open page");
+        assert_eq!(
+            task.units(),
+            before + 2,
+            "logos, their cleanup and a new plan for the open page"
+        );
     }
 
     fn press(c: &str, modifiers: iced::keyboard::Modifiers) -> iced::keyboard::Event {
@@ -1650,6 +1688,22 @@ mod tests {
         );
         let _ = app.update(Message::Category(None));
         assert!(index.apps.iter().all(|a| app.in_category(a)));
+    }
+
+    #[test]
+    fn a_card_shows_the_last_bytes_of_a_download_that_waits() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut card = throttled("eza", |m| {
+            if let Message::Progress(id, p) = m {
+                sent.borrow_mut().push((id, progress_label("Updating…", Some(&p))));
+            }
+        });
+        for done in [1_000_000, 1_500_000, 2_000_000] {
+            card(Progress::Download { done, total: 2_000_000 });
+        }
+        let labels: Vec<_> = sent.borrow().iter().map(|(_, l)| l.clone()).collect();
+        assert_eq!(labels, ["Downloading 1.0 / 2.0 MB", "Downloaded"]);
+        assert!(sent.borrow().iter().all(|(id, _)| id == "eza"));
     }
 
     #[test]

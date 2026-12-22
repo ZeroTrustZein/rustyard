@@ -12,6 +12,7 @@ Details for working on Rustyard's code. Start with [CONTRIBUTING.md](../CONTRIBU
 | `crates/site-web` | Everything rustyard.store runs in the browser (search, filters, theme, downloads), compiled to WebAssembly |
 | `crates/xtask` | Project tasks, below |
 | `worker` | The Cloudflare Worker around `crates/api` ([worker/README.md](../worker/README.md)) |
+| `link-worker` | The Cloudflare Worker that gives contributors their Discord role ([link-worker/README.md](../link-worker/README.md)) |
 | `registry` | App manifests, the programs they replace, and pulled releases |
 | `site` | rustyard.store's stylesheet, pictures, fonts and the OpenAPI file |
 | `packaging` | The AUR package and the `.deb` and `.rpm` builds ([packaging/README.md](../packaging/README.md)) |
@@ -68,3 +69,15 @@ The Release workflow takes these from the `MACOS_CERTIFICATE_P12` (base64), `MAC
 ## Releases
 
 Every merge to `main` runs semantic-release on the squash-merged pull request titles ([CONTRIBUTING.md](../CONTRIBUTING.md#pull-request-titles)). It commits the new version to `Cargo.toml`, `Cargo.lock` and `server.json`, tags it, builds, signs and publishes the binaries, attaches the `.deb` and `.rpm`, updates the Homebrew cask, publishes `rustyard-bin` to the AUR, submits the version to WinGet and publishes `server.json` to the official MCP Registry.
+
+### The embedded index
+
+Every binary contains a registry index, so that a first start without a network shows the catalogue. `crates/core/build.rs` embeds the committed `registry/index.json`, which tests, development builds and builds from source use. To embed another one, set `RUSTYARD_INDEX` to its absolute path when building.
+
+The Release workflow downloads the published index once and gives it to every build, so all binaries of a release embed the same one. It first checks that:
+
+- the Registry workflow on `main` built it (`gh attestation verify`),
+- it is newer than the committed index and lists at least as many apps,
+- the version being released can read it. Rustyard would not start with an index it cannot read.
+
+If the download or a check fails, the release embeds the committed index and the run shows a warning.

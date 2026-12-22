@@ -41,6 +41,7 @@ impl Step {
             Progress::Verify => Step::Verify,
             Progress::Extract | Progress::Install => Step::Install,
             Progress::Run(_) => Step::Run,
+            Progress::Failed(why) => Step::Failed(why),
             // What a package manager prints does not change the step.
             Progress::Output(_) => return None,
         })
@@ -61,6 +62,7 @@ impl Step {
     fn words(&self) -> String {
         match self {
             Step::Waiting => "Waiting".into(),
+            Step::Download(Some(f)) if *f >= 1.0 => "Downloaded".into(),
             Step::Download(Some(f)) => format!("Downloading {:.0}%", f * 100.0),
             Step::Download(None) => "Downloading…".into(),
             Step::Verify => "Verifying…".into(),
@@ -310,6 +312,38 @@ mod tests {
             .filter_map(|d| Step::from_progress(Progress::Download { done: d, total: 0 }, &mut last))
             .count();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn several_rows_download_at_once() {
+        let apps = ["eza", "bat", "fd", "rg"].map(|a| (a.to_string(), a.to_string()));
+        let mut r = Run::new(1, true, false, &apps);
+        r.rows[0].step = Step::Download(Some(0.25));
+        r.rows[1].step = Step::Download(Some(0.5));
+        r.rows[2].step = Step::Download(Some(1.0));
+        assert!((r.share() - 0.35).abs() < 0.001, "{}", r.share());
+        let words: Vec<String> = r.rows.iter().map(|r| r.step.words()).collect();
+        assert_eq!(words, ["Downloading 25%", "Downloading 50%", "Downloaded", "Waiting"]);
+        assert!(
+            !r.moving(),
+            "a download that waits for its turn does not redraw the window"
+        );
+        r.rows[1].step = Step::Failed("no".into());
+        r.rows[2].step = Step::Verify;
+        assert_eq!(r.over(), 1);
+        assert_eq!(r.title(), "Updating 4 apps");
+    }
+
+    #[test]
+    fn a_download_says_at_once_when_it_is_done_or_failed() {
+        let mut last = None;
+        let mut step = |done, total| Step::from_progress(Progress::Download { done, total }, &mut last);
+        assert_eq!(step(10, 0), Some(Step::Download(None)));
+        assert_eq!(step(20, 0), None);
+        assert_eq!(step(20, 20), Some(Step::Download(Some(1.0))));
+        assert_eq!(step(20, 20), None);
+        let failed = Step::from_progress(Progress::Failed("no".into()), &mut last);
+        assert_eq!(failed, Some(Step::Failed("no".into())));
     }
 
     #[test]

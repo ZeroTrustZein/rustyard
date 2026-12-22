@@ -348,7 +348,6 @@ pub fn page(url: &str) -> Result<Option<String>> {
 /// the page is gone (HTTP 404 or 410).
 #[cfg(feature = "net")]
 pub fn page(url: &str) -> Result<Option<String>> {
-    use std::io::Read;
     let resp = net::client()?.get(url).timeout(Duration::from_secs(60)).send()?;
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
@@ -357,9 +356,7 @@ pub fn page(url: &str) -> Result<Option<String>> {
     if !status.is_success() {
         bail!("{url}: HTTP {status}");
     }
-    let mut body = String::new();
-    resp.take(32 * 1024 * 1024).read_to_string(&mut body)?;
-    Ok(Some(body))
+    net::read_text(resp, url).map(Some)
 }
 
 /// `None` if the file does not exist.

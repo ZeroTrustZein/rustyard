@@ -11,7 +11,7 @@ Rustyard should feel instantaneous and cost nothing while idle. These are the ta
 | GUI idle memory | < 80 MiB with the software renderer; GPU renderer reported, not budgeted | Manual: Task Manager / `ps` after start, Discover page |
 | Idle CPU | ~0% | No timers or polling; iced redraws only on input or completed work |
 | Network on start | 1 conditional request | `If-None-Match` on the registry index; a 304 when unchanged |
-| Search | < 5 ms over the full registry | In-memory scan of a few hundred entries; no index structure needed at this size |
+| Search | < 5 ms over the full registry | In-memory scan of every entry, 0.2 to 1.1 ms over 608 apps on an Apple M3 Max (2026-12-21, below); no index structure needed at this size |
 
 ## Why these choices
 
@@ -21,7 +21,7 @@ Rustyard should feel instantaneous and cost nothing while idle. These are the ta
 - **Logos are shrunk once and cached** as 96 px PNGs, so later starts decode only tiny images and work offline.
 - **No database**: a few hundred entries fit in memory; receipts are one small TOML file each.
 - **No async runtime of our own**: work runs on short-lived threads that exit when done.
-- **Release profile**: `opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`, stripped symbols, with `opt-level = 3` for the crates that hash, decompress and decode (sha2, zlib-rs, lzma-rust2, crc32fast, simd-adler32, image, png, fdeflate, zune-jpeg, serde_json). `"z"` alone saved 1.0 MB but made SHA-256 1.5x and logo decoding 1.8-3.6x slower; the overrides keep most of the saving and make those paths faster than before. What is left slower is code in rustyard-core itself: a search takes about 0.4 ms longer and parsing the index about 1.5 ms. Measured on Windows 11 (Ryzen AI 9 465, loaded machine) on 2026-12-18 with a throwaway benchmark at high priority, the four builds interleaved; min / median of 9 runs in ms unless noted:
+- **Release profile**: `opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`, stripped symbols, with `opt-level = 3` for the crates that hash, decompress and decode (sha2, zlib-rs, lzma-rust2, crc32fast, simd-adler32, image, png, fdeflate, zune-jpeg, serde_json) and, since 2026-12-21, for rustyard-core, which searches and reads the index. `"z"` alone saved 1.0 MB but made SHA-256 1.5x and logo decoding 1.8-3.6x slower; the overrides keep most of the saving and make those paths faster than before. That left rustyard-core itself slower: a search took about 0.4 ms longer and parsing the index about 1.5 ms, which its own override now makes up for (next table). Measured on Windows 11 (Ryzen AI 9 465, loaded machine) on 2026-12-18 with a throwaway benchmark at high priority, the four builds interleaved; min / median of 9 runs in ms unless noted:
 
   | | `"s"` (before) | `"z"` | **`"z"` + overrides** | `"s"` + overrides |
   |---|---|---|---|---|
@@ -36,7 +36,21 @@ Rustyard should feel instantaneous and cost nothing while idle. These are the ta
   | `rustyard search grep`, 15 runs | 59 / 95 | 69 / 92 | **77 / 98** | 70 / 94 |
   | GUI window visible, fresh `RUSTYARD_HOME`, 8 runs | 435 / 824 | 481 / 665 | **462 / 758** | 522 / 827 |
 
-  The last two rows show no difference beyond the machine's noise (a second run of 30, `"s"` against the chosen profile: 92 / 124 and 95 / 129 ms). iced creates its window hidden and shows it once the wgpu device and shaders are ready, so the GUI row includes naga's shader translation. With fat LTO, per-crate levels still count: whole-program optimization runs at the root crate's level, but functions keep their own crate's size attributes. Generic code is compiled where it is used, so the `serde_json` override does not reach the index's `Deserialize` code in rustyard-core.
+  The last two rows show no difference beyond the machine's noise (a second run of 30, `"s"` against the chosen profile: 92 / 124 and 95 / 129 ms). iced creates its window hidden and shows it once the wgpu device and shaders are ready, so the GUI row includes naga's shader translation. With fat LTO, per-crate levels still count: whole-program optimization runs at the root crate's level, but functions keep their own crate's size attributes. Generic code is compiled where it is used, so the `serde_json` override does not reach the index's `Deserialize` code in rustyard-core; rustyard-core's own override does.
+
+  rustyard-core at `"z"` and at 3, before and after search stopped copying words that need no copy. Measured on an Apple M3 Max on 2026-12-21 with the published index (608 apps, 2.5 MB). The machine was busy with other builds, so the first rows are CPU time of the thread, not elapsed time, with a throwaway benchmark; lowest / lowest median of 3 interleaved runs in ms:
+
+  | | `"z"`, old search (before) | 3, old search | `"z"`, new search | **3, new search** |
+  |---|---|---|---|---|
+  | Search `grep` | 2.38 / 2.55 | 1.10 / 1.15 | 0.54 / 0.58 | **0.25 / 0.28** |
+  | Search `terminal with gpu rendering` | 5.65 / 5.99 | 2.52 / 2.65 | 2.61 / 2.76 | **1.12 / 1.18** |
+  | Search `open source vs code alternative` | 4.70 / 5.05 | 2.21 / 2.42 | 1.75 / 1.84 | **0.77 / 0.84** |
+  | Search `elastisearch` (misspelled) | 3.11 / 3.34 | 1.42 / 1.49 | 0.99 / 1.03 | **0.46 / 0.48** |
+  | Parse and check the index | 7.32 / 7.76 | 3.92 / 4.29 | 7.09 / 7.57 | **3.91 / 4.36** |
+  | `rustyard search grep`, elapsed, min / median of 60 runs | 20.8 / 22.7 | | | **12.4 / 14.1** |
+  | `rustyard` (arm64) | 8.90 MB | | | **9.67 MB** |
+
+- **The website's WebAssembly has its own profile** (`site` in `Cargo.toml`): the release profile with rustyard-core back at `"z"`, because every visitor downloads it. With rustyard-core at 3 the front page's file grows from 567 to 638 kB, or 182 to 219 kB gzipped (2026-12-21).
 
 ## Measured on Windows 11 x86-64 (2026-12-14)
 

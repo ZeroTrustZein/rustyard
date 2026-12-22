@@ -8,7 +8,7 @@ Rustyard's catalog is open to scripts and agents in two forms: a search API, and
 
 ## REST API
 
-A public, read-only JSON API at `https://api.rustyard.store`. CORS is open to any origin and queries are not logged. It runs the same search code as the `rustyard` CLI, so results rank the same.
+A public, read-only JSON API at `https://api.rustyard.store`. CORS is open to any origin and queries are not logged. Answers are cached for up to five minutes. It runs the same search code as the `rustyard` CLI, so results rank the same.
 
 | Endpoint | Returns |
 |---|---|

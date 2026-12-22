@@ -10,7 +10,7 @@ use crate::{Result, bail};
 #[cfg(feature = "net")]
 use reqwest::StatusCode;
 #[cfg(feature = "net")]
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 #[cfg(feature = "net")]
 use reqwest::header::{CONTENT_RANGE, ETAG, IF_NONE_MATCH, RANGE};
 use sha2::{Digest, Sha256};
@@ -50,7 +50,7 @@ pub fn client() -> Result<&'static Client> {
         .build()
         .map_err(|e| {
             let cause = std::error::Error::source(&e).map(|s| format!(" ({s})")).unwrap_or_default();
-            Error::new(format!(
+            Error::network(format!(
                 "cannot make secure connections{cause}. If this system has no trusted root certificates, install the ca-certificates package."
             ))
         })?;
@@ -65,28 +65,51 @@ fn check_https(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Checksum files and API replies are far smaller.
+#[cfg(feature = "net")]
+const MAX_TEXT: u64 = 32 * 1024 * 1024;
+#[cfg(feature = "net")]
+const MAX_IF_CHANGED: u64 = 64 * 1024 * 1024;
+
 #[cfg(feature = "net")]
 pub fn get_text(url: &str) -> Result<String> {
     check_https(url)?;
-    let resp = client()?.get(url).timeout(Duration::from_secs(60)).send()?;
-    if !resp.status().is_success() {
-        bail!("{url}: HTTP {}", resp.status());
-    }
-    // Checksum files and registry indexes are small; refuse anything huge.
-    let mut body = String::new();
-    resp.take(32 * 1024 * 1024).read_to_string(&mut body)?;
-    Ok(body)
+    text(get_with(client()?, url, Duration::from_secs(60), MAX_TEXT)?)
+}
+
+/// The whole body as text, or an error if it is too large.
+#[cfg(feature = "net")]
+pub(crate) fn read_text(resp: Response, url: &str) -> Result<String> {
+    text(read_body(resp, url, MAX_TEXT)?)
+}
+
+#[cfg(feature = "net")]
+fn text(bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|_| Error::new("stream did not contain valid UTF-8"))
 }
 
 #[cfg(feature = "net")]
 pub fn get_bytes(url: &str, max: u64) -> Result<Vec<u8>> {
     check_https(url)?;
-    let resp = client()?.get(url).timeout(Duration::from_secs(30)).send()?;
+    get_with(client()?, url, Duration::from_secs(30), max)
+}
+
+#[cfg(feature = "net")]
+fn get_with(client: &Client, url: &str, timeout: Duration, max: u64) -> Result<Vec<u8>> {
+    let resp = client.get(url).timeout(timeout).send()?;
     if !resp.status().is_success() {
         bail!("{url}: HTTP {}", resp.status());
     }
+    read_body(resp, url, max)
+}
+
+/// The whole body, or an error if it is larger than `max` bytes.
+#[cfg(feature = "net")]
+fn read_body(resp: Response, url: &str, max: u64) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    resp.take(max + 1).read_to_end(&mut body)?;
+    resp.take(max + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| Error::network(e.to_string()))?;
     if body.len() as u64 > max {
         bail!("{url}: larger than {max} bytes");
     }
@@ -111,6 +134,11 @@ pub fn get_if_changed(url: &str, etag: Option<&str>) -> Result<Fetched> {
 
 #[cfg(feature = "net")]
 pub(crate) fn get_if_changed_with(client: &Client, url: &str, etag: Option<&str>) -> Result<Fetched> {
+    get_if_changed_up_to(client, url, etag, MAX_IF_CHANGED)
+}
+
+#[cfg(feature = "net")]
+fn get_if_changed_up_to(client: &Client, url: &str, etag: Option<&str>, max: u64) -> Result<Fetched> {
     let mut req = client.get(url).timeout(Duration::from_secs(60));
     if let Some(tag) = etag {
         req = req.header(IF_NONE_MATCH, tag);
@@ -127,8 +155,7 @@ pub(crate) fn get_if_changed_with(client: &Client, url: &str, etag: Option<&str>
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let mut bytes = Vec::new();
-    resp.take(64 * 1024 * 1024).read_to_end(&mut bytes)?;
+    let bytes = read_body(resp, url, max)?;
     Ok(Fetched::Body { bytes, etag })
 }
 
@@ -264,7 +291,7 @@ impl Partial {
         loop {
             let n = resp
                 .read(&mut buf)
-                .map_err(|e| Failure::Retry(Error::new(format!("download interrupted: {e}"))))?;
+                .map_err(|e| Failure::Retry(Error::network(format!("download interrupted: {e}"))))?;
             if n == 0 {
                 break;
             }
@@ -274,7 +301,7 @@ impl Partial {
             progress(self.done, self.total.unwrap_or(0));
         }
         if let Some(total) = self.total.filter(|&t| t != self.done) {
-            return Err(Failure::Retry(Error::new(format!(
+            return Err(Failure::Retry(Error::network(format!(
                 "download incomplete: got {} of {total} bytes",
                 self.done
             ))));
@@ -305,6 +332,10 @@ pub fn download(url: &str, _dest: &Path, _progress: &mut dyn FnMut(u64, u64)) ->
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -368,11 +399,16 @@ pub(crate) mod tests {
         Client::builder().no_proxy().timeout(timeout).build().unwrap()
     }
 
-    fn get(url: &str) -> (Result<String>, Vec<u8>) {
-        get_with(&test_client(), url)
+    /// [`download`] from the local test server.
+    pub(crate) fn download_here(url: &str, dest: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<String> {
+        download_with(&test_client(), url, dest, Duration::ZERO, progress)
     }
 
-    fn get_with(client: &Client, url: &str) -> (Result<String>, Vec<u8>) {
+    fn fetch(url: &str) -> (Result<String>, Vec<u8>) {
+        fetch_with(&test_client(), url)
+    }
+
+    fn fetch_with(client: &Client, url: &str) -> (Result<String>, Vec<u8>) {
         let dir = crate::archive::tests::temp_dir("net");
         let dest = dir.join("file");
         let r = download_with(client, url, &dest, Duration::ZERO, &mut |_, _| {});
@@ -384,6 +420,14 @@ pub(crate) mod tests {
     const CUT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"a\"\r\n\r\n0123";
 
     #[test]
+    fn only_https_urls_are_fetched() {
+        for url in ["http://example.invalid/", "ftp://example.invalid/", "example.invalid"] {
+            assert!(check_https(url).is_err(), "{url}");
+        }
+        assert!(check_https("https://example.invalid/").is_ok());
+    }
+
+    #[test]
     fn resumes_after_a_dropped_connection() {
         let (url, server) = serve(vec![
             reply(CUT),
@@ -391,7 +435,7 @@ pub(crate) mod tests {
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nETag: \"a\"\r\nContent-Range: bytes 4-9/10\r\n\r\n456789",
             ),
         ]);
-        let (r, bytes) = get(&url);
+        let (r, bytes) = fetch(&url);
         assert_eq!(bytes, b"0123456789");
         assert_eq!(r.unwrap(), hex(&Sha256::digest(b"0123456789")));
         let requests = server.join().unwrap();
@@ -407,14 +451,14 @@ pub(crate) mod tests {
             "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n",
         ] {
             let (url, server) = serve(vec![reply(CUT), reply(second), reply(whole)]);
-            let (r, bytes) = get(&url);
+            let (r, bytes) = fetch(&url);
             assert_eq!(bytes, b"new");
             assert_eq!(r.unwrap(), hex(&Sha256::digest(b"new")));
             assert!(!server.join().unwrap()[2].contains("range:"));
         }
         // A server that ignores the range sends everything again.
         let (url, server) = serve(vec![reply(CUT), reply(whole)]);
-        assert_eq!(get(&url).1, b"new");
+        assert_eq!(fetch(&url).1, b"new");
         server.join().unwrap();
     }
 
@@ -450,7 +494,7 @@ pub(crate) mod tests {
         }));
         // Not joined, as it goes on waiting for the attempts nobody makes.
         let (url, _server) = serve(replies);
-        let (r, bytes) = get_with(&client_that_waits(Duration::from_secs(2)), &url);
+        let (r, bytes) = fetch_with(&client_that_waits(Duration::from_secs(2)), &url);
         r.unwrap();
         assert_eq!(bytes, [b'x'; 25]);
         assert!(!ended.load(Ordering::SeqCst), "the stall ended by itself");
@@ -478,15 +522,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_body_over_the_limit_is_an_error_not_cut_short() {
+        const FIVE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n12345";
+        let client = test_client();
+        let (url, server) = serve((0..4).map(|_| reply(FIVE)).collect());
+        let wait = Duration::from_secs(30);
+        assert_eq!(get_with(&client, &url, wait, 5).unwrap(), b"12345");
+        let too_large = format!("{url}: larger than 4 bytes");
+        let e = get_with(&client, &url, wait, 4).unwrap_err();
+        assert!(e.0 == too_large && !e.is_network(), "{e:?}");
+        let whole = get_if_changed_up_to(&client, &url, None, 5).unwrap();
+        assert!(matches!(whole, Fetched::Body { bytes, .. } if bytes == b"12345"));
+        let e = get_if_changed_up_to(&client, &url, None, 4).err().unwrap();
+        assert_eq!(e.0, too_large);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn only_a_missing_answer_is_a_network_error() {
+        let client = test_client();
+        let wait = Duration::from_secs(30);
+        let (url, server) = serve(vec![
+            reply("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            reply("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            reply(CUT),
+        ]);
+        for status in ["404", "503"] {
+            let e = get_with(&client, &url, wait, 100).unwrap_err();
+            assert!(e.0.contains(status) && !e.is_network(), "{e:?}");
+        }
+        let e = get_with(&client, &url, wait, 100).unwrap_err();
+        assert!(e.is_network(), "cut off halfway: {e:?}");
+        server.join().unwrap();
+        let e = get_with(&client, &url, wait, 100).unwrap_err();
+        assert!(
+            e.is_network() && e.to_string().starts_with("network error: "),
+            "nobody listens any more: {e:?}"
+        );
+    }
+
+    #[test]
     fn gives_up() {
         let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         let (url, server) = serve(vec![reply(missing)]);
-        assert!(get(&url).0.unwrap_err().to_string().contains("404"));
+        assert!(fetch(&url).0.unwrap_err().to_string().contains("404"));
         server.join().unwrap();
 
         let busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let (url, server) = serve((0..ATTEMPTS).map(|_| reply(busy)).collect());
-        assert!(get(&url).0.unwrap_err().to_string().contains("503"));
+        assert!(fetch(&url).0.unwrap_err().to_string().contains("503"));
         server.join().unwrap();
     }
 }

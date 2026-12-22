@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
 
+pub const API: &str = "https://api.rustyard.store";
 pub const SITE: &str = "https://rustyard.store";
 pub const DOCS: &str = "https://rustyard.store/agents/";
 pub const OPENAPI: &str = "https://rustyard.store/api/v1/openapi.json";
@@ -49,7 +50,10 @@ const CORS: [(&str, &str); 5] = [
     ("access-control-max-age", "86400"),
 ];
 
-const CACHE: &str = "public, max-age=300";
+/// Cloudflare keeps these answers in front of the Worker. Without
+/// `stale-if-error=0` it would go on using them after the five minutes for
+/// as long as the Worker fails.
+const CACHE: &str = "public, max-age=300, stale-if-error=0";
 
 pub struct Request<'a> {
     pub method: &'a str,
@@ -107,7 +111,7 @@ pub fn error(status: u16, message: &str) -> Response {
 }
 
 pub fn too_many_requests() -> Response {
-    with_cors(
+    finished(
         error(
             429,
             &format!("Too many requests: the limit is {RATE_LIMIT} a minute. Try again shortly."),
@@ -120,9 +124,14 @@ fn unavailable() -> Response {
     error(503, "Registry data is not available right now. Try again in a minute.").header("retry-after", "60")
 }
 
-fn with_cors(mut res: Response) -> Response {
+/// The headers every response has. Cloudflare's cache keeps a response that
+/// has no `cache-control`, so one that sets none is `no-store`.
+fn finished(mut res: Response) -> Response {
     for (name, value) in CORS {
         res = res.header(name, value);
+    }
+    if res.get("cache-control").is_none() {
+        res = res.header("cache-control", "no-store");
     }
     res.header("x-content-type-options", "nosniff")
 }
@@ -144,13 +153,13 @@ pub fn limit_key(ip: Option<&str>) -> String {
 /// `data` is `None` while there is no good registry copy.
 pub fn handle(req: &Request, data: Option<&Index>) -> Response {
     if req.method == "OPTIONS" {
-        return with_cors(Response::empty(204));
+        return finished(Response::empty(204));
     }
     let mut res = route(req, data).unwrap_or_else(|e| e);
     if req.method == "HEAD" {
         res.body.clear();
     }
-    with_cors(res)
+    finished(res)
 }
 
 fn route(req: &Request, data: Option<&Index>) -> Result<Response, Response> {
@@ -171,12 +180,11 @@ fn route(req: &Request, data: Option<&Index>) -> Result<Response, Response> {
     }
 
     if path == "/" {
-        let origin = url.origin().ascii_serialization();
         let about = json!({
             "name": "Rustyard registry API",
             "docs": DOCS,
             "openapi": OPENAPI,
-            "mcp": format!("{origin}/mcp"),
+            "mcp": format!("{API}/mcp"),
             "endpoints": [
                 "/v1/search?q=",
                 "/v1/apps/{id}",
@@ -189,7 +197,9 @@ fn route(req: &Request, data: Option<&Index>) -> Result<Response, Response> {
         return Ok(Response::json(200, &about).header("cache-control", CACHE));
     }
     if path == "/openapi.json" {
-        return Ok(Response::empty(302).header("location", OPENAPI));
+        return Ok(Response::empty(302)
+            .header("location", OPENAPI)
+            .header("cache-control", CACHE));
     }
 
     let param = |name: &str| url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
@@ -1086,6 +1096,63 @@ aliases = ["ai"]
     }
 
     #[test]
+    fn only_good_reads_can_be_cached() {
+        let cached = [
+            "/",
+            "/openapi.json",
+            "/v1/search?q=grep",
+            "/v1/features",
+            "/v1/resolve?q=fast",
+            "/v1/compare?apps=ripgrep,fd",
+            "/v1/apps/ripgrep",
+            "/v1/alternatives/grep",
+        ];
+        for url in cached {
+            for method in ["GET", "HEAD"] {
+                let res = call(method, url, None);
+                assert!(matches!(res.status, 200 | 302), "{url}: {}", res.status);
+                assert_eq!(res.get("cache-control"), Some(CACHE), "{method} {url}");
+            }
+        }
+        let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let list = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let note = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        for res in [
+            call("POST", "/mcp", Some(ping)),
+            call("POST", "/mcp", Some(list)),
+            call("POST", "/mcp", Some(note)),
+            call("POST", "/mcp", Some(b"[]")),
+            call("POST", "/mcp", None),
+            call("OPTIONS", "/v1/search?q=grep", None),
+            call("POST", "/v1/search?q=grep", None),
+            get("/mcp"),
+            get("/nope"),
+            get("/v1/search"),
+            get("/v1/apps/does-not-exist"),
+            get("/v1/alternatives/not-a-known-program"),
+            get("/v1/compare?apps=ripgrep,does-not-exist"),
+            too_many_requests(),
+        ] {
+            assert_eq!(res.get("cache-control"), Some("no-store"), "{res:?}");
+            assert_eq!(res.get("access-control-allow-origin"), Some("*"));
+        }
+    }
+
+    #[test]
+    fn the_host_and_scheme_do_not_change_the_answer() {
+        let about = |url| {
+            let req = Request {
+                method: "GET",
+                url,
+                body: None,
+                protocol_version: None,
+            };
+            handle(&req, None)
+        };
+        assert_eq!(about("http://localhost:8787/"), about("https://api.rustyard.store/"));
+    }
+
+    #[test]
     fn no_data_is_a_503_with_retry_after() {
         let req = Request {
             method: "GET",
@@ -1096,6 +1163,7 @@ aliases = ["ai"]
         let res = handle(&req, None);
         assert_eq!(res.status, 503);
         assert_eq!(res.get("retry-after"), Some("60"));
+        assert_eq!(res.get("cache-control"), Some("no-store"));
         // The root and the docs pointer need no data.
         let root = Request {
             url: "https://api.rustyard.store/",

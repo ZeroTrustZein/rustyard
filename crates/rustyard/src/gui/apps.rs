@@ -1250,22 +1250,50 @@ impl Rustyard {
     /// of. With features pressed they come as search finds them, the apps
     /// known to have them all fully first; without, in the order picked.
     pub(super) fn browsed(&self) -> (Vec<&App>, needs::Unknown) {
+        let mut browsed = self.browsed.borrow_mut();
+        let fresh = browsed.as_ref().is_some_and(|b| {
+            b.category == self.category
+                && b.desktop_only == self.desktop_only
+                && b.sort == self.sort
+                && b.need == self.need
+                && b.include_unknown == self.include_unknown
+                && std::ptr::eq(b.index.as_ptr(), Arc::as_ptr(&self.index))
+        });
+        if !fresh {
+            let (apps, unknown) = self.list_browsed();
+            *browsed = Some(Browsed {
+                index: Arc::downgrade(&self.index),
+                category: self.category.clone(),
+                desktop_only: self.desktop_only,
+                sort: self.sort,
+                need: self.need.clone(),
+                include_unknown: self.include_unknown,
+                apps,
+                unknown,
+            });
+        }
+        let browsed = browsed.as_ref().expect("listed just above");
+        let apps = browsed.apps.iter().map(|at| &self.index.apps[*at]).collect();
+        (apps, browsed.unknown)
+    }
+
+    /// What [`Self::browsed`] keeps: the apps as positions in the index.
+    fn list_browsed(&self) -> (Vec<usize>, needs::Unknown) {
+        let all = &self.index.apps;
         if !self.need.is_empty() {
             let q = self.list_query("", self.category.as_deref(), self.desktop_only);
             let found = search::find(&self.index, &q);
             let unknown = self.unknowns(&found);
-            return (found.hits.into_iter().map(|h| h.app).collect(), unknown);
+            let position = |hit: &search::Hit| all.iter().position(|a| std::ptr::eq(a, hit.app));
+            return (found.hits.iter().filter_map(position).collect(), unknown);
         }
-        let mut apps: Vec<&App> = self
-            .index
-            .apps
-            .iter()
-            .filter(|a| self.in_category(a) && (!self.desktop_only || a.manifest.gui))
+        let mut apps: Vec<usize> = (0..all.len())
+            .filter(|at| self.in_category(&all[*at]) && (!self.desktop_only || all[*at].manifest.gui))
             .collect();
         match self.sort {
-            Sort::Popular => apps.sort_by_key(|a| std::cmp::Reverse(a.meta.stars)),
-            Sort::Recent => apps.sort_by(|a, b| b.meta.released_at.cmp(&a.meta.released_at)),
-            Sort::Name => apps.sort_by_key(|a| a.manifest.name.to_lowercase()),
+            Sort::Popular => apps.sort_by_key(|at| std::cmp::Reverse(all[*at].meta.stars)),
+            Sort::Recent => apps.sort_by_key(|at| std::cmp::Reverse(&all[*at].meta.released_at)),
+            Sort::Name => apps.sort_by_cached_key(|at| all[*at].manifest.name.to_lowercase()),
         }
         (apps, needs::Unknown::default())
     }
@@ -2141,6 +2169,64 @@ mod tests {
         let (_, count, rows, _) = app.found(1);
         assert_eq!(count, 2);
         assert!(!rows[0].0.manifest.gui);
+    }
+
+    /// Marks what is cached, so that a list still marked was not made again.
+    fn listed_again(app: &Rustyard) -> bool {
+        let mark = needs::Unknown {
+            left_out: usize::MAX,
+            listed: 0,
+        };
+        let again = app.browsed().1 != mark;
+        app.browsed.borrow_mut().as_mut().unwrap().unknown = mark;
+        again
+    }
+
+    #[test]
+    fn a_category_page_is_listed_again_only_when_something_it_depends_on_changes() {
+        let dir = std::env::temp_dir().join(format!("rustyard-browsed-test-{}", std::process::id()));
+        let mut app = Rustyard::boot_in(Paths::under(dir)).0;
+        app.index = Arc::new(crate::cli::tests::featured());
+        assert!(listed_again(&app));
+        assert!(!listed_again(&app), "kept between frames");
+        app.shown += PAGE;
+        app.query = "x".into();
+        assert!(!listed_again(&app), "neither changes the list");
+
+        app.sort = Sort::Name;
+        assert!(listed_again(&app), "sort");
+        app.category = Some("terminal".into());
+        assert!(listed_again(&app), "category");
+        app.desktop_only = !app.desktop_only;
+        assert!(listed_again(&app), "desktop only");
+        app.need.push("splits".into());
+        assert!(listed_again(&app), "features");
+        app.include_unknown = true;
+        assert!(listed_again(&app), "unknown apps");
+        assert!(!listed_again(&app));
+
+        app.index = Arc::new((*app.index).clone());
+        assert!(listed_again(&app), "another index");
+        Arc::make_mut(&mut app.index).apps.clear();
+        assert!(listed_again(&app), "the index changed in place");
+        assert!(app.browsed().0.is_empty());
+    }
+
+    #[test]
+    fn a_category_page_is_in_the_order_picked() {
+        let dir = std::env::temp_dir().join(format!("rustyard-browsed-sort-{}", std::process::id()));
+        let mut app = Rustyard::boot_in(Paths::under(dir)).0;
+        app.sort = Sort::Popular;
+        assert!(app.browsed().0.is_sorted_by_key(|a| std::cmp::Reverse(a.meta.stars)));
+        app.sort = Sort::Recent;
+        assert!(
+            app.browsed()
+                .0
+                .is_sorted_by_key(|a| std::cmp::Reverse(&a.meta.released_at))
+        );
+        app.sort = Sort::Name;
+        assert!(app.browsed().0.is_sorted_by_key(|a| a.manifest.name.to_lowercase()));
+        assert_eq!(app.browsed().0.len(), app.index.apps.len());
     }
 
     #[test]

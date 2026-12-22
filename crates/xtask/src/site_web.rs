@@ -31,7 +31,8 @@ pub fn run(root: &Path) -> Result {
             "-q",
             "-p",
             "rustyard-site-web",
-            "--release",
+            "--profile",
+            "site",
             "--target",
             "wasm32-unknown-unknown",
         ];
@@ -47,7 +48,7 @@ pub fn run(root: &Path) -> Result {
                 "--out-name",
                 name,
             ])
-            .arg("target/wasm32-unknown-unknown/release/rustyard_site_web.wasm")
+            .arg("target/wasm32-unknown-unknown/site/rustyard_site_web.wasm")
             .current_dir(root)
             .status()
             .map_err(|e| format!("wasm-bindgen: {e}"))?;

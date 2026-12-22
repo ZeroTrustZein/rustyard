@@ -74,7 +74,7 @@ jobs:
             const pathLabels = [
               [/^registry\/(incumbents|security)\.toml$|^registry\/index\.json$/, ["registry"]],
               [/^registry\/security\.toml$/, ["security"]],
-              [/^site\/|^crates\/site-search\/|^scripts\/site-parity\.mjs$|^crates\/core\/src\/bin\/rustyard-site\.rs$|^\.github\/workflows\/site/, ["website"]],
+              [/^site\/|^crates\/site-search\/|^scripts\/site-parity\.mjs$|^crates\/core\/src\/bin\/rustyard-site(\.rs$|\/)|^\.github\/workflows\/site/, ["website"]],
               [/^crates\/rustyard\/src\/(gui|renderer)/, ["desktop app"]],
               [/^crates\/api\/|^worker\/|^crates\/rustyard\/src\/mcp\.rs$|^server\.json$/, ["api & mcp"]],
               [/^packaging\/|^nix\/|^flake\.(nix|lock)$|^crates\/xtask\/src\/packages\.rs$/, ["packaging"]],

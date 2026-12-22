@@ -3,7 +3,7 @@
   "name": "io.github.rustyardorg/rustyard",
   "title": "Rustyard",
   "description": "Search Rustyard's registry of apps written in Rust and find Rust alternatives to common programs.",
-  "version": "0.45.0",
+  "version": "0.47.0",
   "websiteUrl": "https://rustyard.store/agents/",
   "repository": {
     "url": "https://github.com/rustyardorg/rustyard",

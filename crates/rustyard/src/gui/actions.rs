@@ -47,16 +47,21 @@ impl Rustyard {
             // What went wrong with old names, said once each.
             let mut notes: Vec<String> = Vec::new();
             let blocked = jobs.iter().any(|(.., t)| t.is_some()).then(replace::blocked).flatten();
-            for (i, (plan, app, takeover)) in jobs.iter().enumerate() {
+            let report = |i: usize| {
                 let mut last = None;
                 // The card shows bytes too, not only the progress window.
-                let mut card = throttled(&plan.id, |m| drop(tx.unbounded_send(m)));
-                let r = install::execute(plan, app, &host, &paths, false, &mut |p| {
+                let mut card = throttled(&jobs[i].0.id, |m| drop(tx.unbounded_send(m)));
+                move |p: Progress| {
                     card(p.clone());
                     if let Some(s) = Step::from_progress(p, &mut last) {
                         step(i, s);
                     }
-                });
+                }
+            };
+            let plans: Vec<&Plan> = jobs.iter().map(|(p, ..)| p).collect();
+            install::fetch_ahead(&plans, &paths, report, |i, download| {
+                let (plan, app, takeover) = &jobs[i];
+                let r = download.and_then(|d| install::complete(plan, app, &host, &paths, d, false, &mut report(i)));
                 let (r, note) = match r {
                     Ok(done) => (Ok(done.receipt), done.note),
                     Err(e) => (Err(e), None),
@@ -79,7 +84,7 @@ impl Rustyard {
                     },
                 );
                 results.push((plan.id.clone(), r.map_err(|e| e.to_string())));
-            }
+            });
             let wants_path = add_path
                 && results
                     .iter()
@@ -712,7 +717,13 @@ impl Rustyard {
                         self.sync_status = "updated".into();
                         self.auto_updated = true;
                         let open = self.detail.clone().map_or_else(Task::none, |id| self.plan(id));
-                        return Task::batch([self.load_icons(), self.auto_update_all(), open, self.ask_homebrew()]);
+                        return Task::batch([
+                            self.load_icons(),
+                            self.remove_unused_icons(),
+                            self.auto_update_all(),
+                            open,
+                            self.ask_homebrew(),
+                        ]);
                     }
                     Ok(None) => {
                         self.sync_status = "up to date".into();

@@ -11,6 +11,7 @@ use crate::platform::Os;
 use crate::policy::Block;
 use crate::{Error, Result, bail, funding, net, receipts, self_update};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub const SCHEMA: u32 = 1;
@@ -29,7 +30,7 @@ pub const LEGACY_URL: &str = "https://github.com/rustyardorg/rustyard/releases/d
 /// The largest index accepted, after decompression.
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
 
-/// Snapshot of `registry/index.json` at build time, deflated by `build.rs`:
+/// Snapshot of the index at build time, chosen and deflated by `build.rs`:
 /// it would otherwise be over half a megabyte of the binary.
 const BUNDLED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.json.deflate"));
 
@@ -37,7 +38,8 @@ const BUNDLED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.json.defl
 /// download is chosen without inflating the snapshot.
 const BUNDLED_GENERATED_AT: &str = include_str!(concat!(env!("OUT_DIR"), "/generated_at"));
 
-/// The snapshot of `registry/index.json` compiled into the binary.
+/// The snapshot compiled into the binary: the newest published index in a
+/// release, `registry/index.json` in any other build.
 pub fn bundled() -> String {
     use std::io::Read;
     let mut json = String::new();
@@ -597,20 +599,56 @@ fn normalized(s: &str) -> impl Iterator<Item = char> {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase)
 }
 
+fn normalized_ascii(s: &str) -> impl Iterator<Item = u8> {
+    s.bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase())
+}
+
 /// Lowercase alphanumerics only: "VS Code" and "vscode" compare equal.
 pub fn normalize(s: &str) -> String {
-    normalized(s).collect()
+    if !s.is_ascii() {
+        return normalized(s).collect();
+    }
+    let mut out = String::with_capacity(s.len());
+    out.extend(normalized_ascii(s).map(char::from));
+    out
+}
+
+/// [`normalize`] without a copy of text that is normalized already, as most
+/// ids and words are.
+pub(crate) fn normal_form(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        s.into()
+    } else {
+        normalize(s).into()
+    }
+}
+
+/// Whether `s` normalizes to `n`. Builds no strings and stops at the first
+/// character that differs.
+pub(crate) fn normalizes_to(s: &str, n: &str) -> bool {
+    if s.is_ascii() {
+        normalized_ascii(s).eq(n.bytes())
+    } else {
+        normalized(s).eq(n.chars())
+    }
+}
+
+/// Whether `s` normalizes to something that starts with `n`, compared like
+/// [`normalizes_to`].
+pub(crate) fn normalizes_to_start(s: &str, n: &str) -> bool {
+    let mut chars = normalized(s);
+    n.chars().all(|c| chars.next() == Some(c))
 }
 
 impl Incumbent {
     pub fn matches(&self, name: &str) -> bool {
-        self.matches_normalized(&normalize(name))
+        self.matches_normalized(&normal_form(name))
     }
 
-    /// Search asks this tens of thousands of times, so it builds no strings
-    /// and stops at the first character that differs.
     pub(crate) fn matches_normalized(&self, n: &str) -> bool {
-        let same = |s: &str| normalized(s).eq(n.chars());
+        let same = |s: &str| normalizes_to(s, n);
         !n.is_empty() && (same(&self.id) || same(&self.name) || self.aliases.iter().any(|a| same(a)))
     }
 }
@@ -669,7 +707,7 @@ impl Index {
     }
 
     pub fn incumbent(&self, name: &str) -> Option<&Incumbent> {
-        let n = normalize(name);
+        let n = normal_form(name);
         self.incumbents.iter().find(|i| i.matches_normalized(&n))
     }
 
@@ -701,28 +739,83 @@ impl Index {
     }
 }
 
-/// Load the newest index available locally: the cached download, or the
-/// snapshot compiled into the binary.
+/// Load the newest index of the registry at `url` available locally: the
+/// cached download, or the snapshot compiled into the binary. The snapshot is
+/// the official registry's, so another registry's download is used whatever
+/// its date.
 ///
 /// Full parsing and validation is most of the start-up time, so the
 /// snapshot is only inflated and parsed when it is the one used: the cache,
 /// which is nearly always the newer one, is compared with its timestamp.
-pub fn load(paths: &Paths) -> Index {
-    let cached = std::fs::read(cache_file(paths))
-        .ok()
-        .and_then(|b| Index::parse(&b).ok());
-    match cached {
+pub fn load(paths: &Paths, url: &str) -> Index {
+    if !is_official(url)
+        && let Some(own) = cached(paths, url)
+    {
+        return own;
+    }
+    match cached(paths, DEFAULT_URL) {
         Some(c) if c.generated_at.as_str() >= BUNDLED_GENERATED_AT => c,
         _ => Index::parse(bundled().as_bytes()).expect("bundled registry index is valid"),
     }
 }
 
-fn cache_file(paths: &Paths) -> std::path::PathBuf {
-    paths.cache.join("index.json")
+fn cached(paths: &Paths, url: &str) -> Option<Index> {
+    Index::parse(&std::fs::read(cache_file(paths, url)).ok()?).ok()
 }
 
-fn etag_file(paths: &Paths) -> std::path::PathBuf {
-    paths.cache.join("index.etag")
+/// Whether `url` is [`DEFAULT_URL`] or [`LEGACY_URL`], in any letter case and
+/// with any query.
+fn is_official(url: &str) -> bool {
+    let plain = url.trim().split(['?', '#']).next().unwrap_or_default();
+    [DEFAULT_URL, LEGACY_URL].iter().any(|u| u.eq_ignore_ascii_case(plain))
+}
+
+/// Each registry has its own files, so dates are only compared within one.
+fn cache_name(url: &str) -> String {
+    if is_official(url) {
+        "index".into()
+    } else {
+        format!("index-{}", &net::sha256(url.as_bytes())[..16])
+    }
+}
+
+fn cache_file(paths: &Paths, url: &str) -> std::path::PathBuf {
+    paths.cache.join(cache_name(url) + ".json")
+}
+
+/// Not `index.etag`, which older versions keep with the ETag alone in it and
+/// send as it is.
+fn synced_file(paths: &Paths, url: &str) -> std::path::PathBuf {
+    paths.cache.join(cache_name(url) + ".synced")
+}
+
+/// The ETag of the last index downloaded and that index's `generated_at`.
+struct Synced {
+    etag: String,
+    generated_at: String,
+}
+
+impl Synced {
+    fn read(paths: &Paths, url: &str) -> Option<Synced> {
+        let text = std::fs::read_to_string(synced_file(paths, url)).ok()?;
+        let (etag, generated_at) = text.split_once('\n')?;
+        Some(Synced {
+            etag: etag.into(),
+            generated_at: generated_at.into(),
+        })
+    }
+
+    fn write(&self, paths: &Paths, url: &str) -> Result<()> {
+        let text = format!("{}\n{}", self.etag, self.generated_at);
+        receipts::write_atomic(&synced_file(paths, url), text.as_bytes())
+    }
+
+    /// Whether a server that still has this index has nothing newer than
+    /// `current`. It may: a damaged cache leaves the snapshot in use, and
+    /// another Rustyard may have synced since this one started.
+    fn is_covered_by(&self, current: &Index) -> bool {
+        self.generated_at <= current.generated_at
+    }
 }
 
 pub enum SyncOutcome {
@@ -731,7 +824,8 @@ pub enum SyncOutcome {
 }
 
 /// Download the index if it changed. Refuses indexes that fail validation
-/// or that are older than the one already in use (rollback protection).
+/// or that are older than the one already held from `url` (rollback
+/// protection).
 pub fn sync(paths: &Paths, url: &str, current: &Index) -> Result<SyncOutcome> {
     sync_with(paths, url, current, &|url, etag| net::get_if_changed(url, etag))
 }
@@ -739,8 +833,17 @@ pub fn sync(paths: &Paths, url: &str, current: &Index) -> Result<SyncOutcome> {
 type Get<'a> = &'a dyn Fn(&str, Option<&str>) -> Result<net::Fetched>;
 
 fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<SyncOutcome> {
-    let etag = std::fs::read_to_string(etag_file(paths)).ok();
-    let etag = etag.as_deref().filter(|_| cache_file(paths).exists());
+    // Until another registry's first download, `current` is the official one.
+    let held = if is_official(url) {
+        Some(current.generated_at.clone())
+    } else {
+        cached(paths, url)
+            .map(|i| i.generated_at)
+            .or_else(|| Synced::read(paths, url).map(|s| s.generated_at))
+    };
+    let synced =
+        Synced::read(paths, url).filter(|s| held.as_ref() == Some(&current.generated_at) && s.is_covered_by(current));
+    let etag = synced.as_ref().map(|s| s.etag.as_str());
     let mut fetched = get(url, etag)?;
     // A registry release from before index.json.gz was published, or a
     // mirror that has only the uncompressed file. The ETag then belongs to
@@ -754,12 +857,13 @@ fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<Sync
         net::Fetched::Body { bytes, etag } => {
             let bytes = gunzip(&bytes, MAX_INDEX).map_err(|e| Error::new(format!("registry rejected: {e}")))?;
             let index = Index::parse(&bytes).map_err(|e| Error::new(format!("registry rejected: {e}")))?;
-            if index.generated_at < current.generated_at {
+            if held.is_some_and(|h| index.generated_at < h) {
                 bail!("registry rejected: it is older than the registry already in use");
             }
-            receipts::write_atomic(&cache_file(paths), &bytes)?;
-            if let Some(tag) = etag {
-                receipts::write_atomic(&etag_file(paths), tag.as_bytes())?;
+            receipts::write_atomic(&cache_file(paths, url), &bytes)?;
+            if let Some(etag) = etag {
+                let generated_at = index.generated_at.clone();
+                Synced { etag, generated_at }.write(paths, url)?;
             }
             if index.generated_at == current.generated_at && index == *current {
                 return Ok(SyncOutcome::Unchanged);
@@ -772,7 +876,7 @@ fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<Sync
 /// Decompress a gzipped index, at most `max` bytes of it. Told
 /// apart by gzip's magic number rather than the URL, so plain JSON (from
 /// [`LEGACY_URL`], a mirror, or a server that already decoded it) passes through.
-fn gunzip(bytes: &[u8], max: u64) -> Result<std::borrow::Cow<'_, [u8]>> {
+fn gunzip(bytes: &[u8], max: u64) -> Result<Cow<'_, [u8]>> {
     use std::io::Read;
     if !bytes.starts_with(&[0x1f, 0x8b]) {
         return Ok(bytes.into());
@@ -992,6 +1096,33 @@ mod tests {
     }
 
     #[test]
+    fn every_way_to_compare_normalized_names_agrees() {
+        let names = [
+            "",
+            "-",
+            "grep",
+            "VS Code",
+            "7-Zip",
+            "Größe",
+            "İstanbul",
+            "ΣΑΣ",
+            "K8s",
+            "\u{212a}8s",
+            "日本語 IME",
+            "e\u{301}t",
+        ];
+        for s in names {
+            let slow: String = normalized(s).collect();
+            assert_eq!(normalize(s), slow);
+            assert_eq!(normal_form(s), slow);
+            for n in names.map(normalize) {
+                assert_eq!(normalizes_to(s, &n), slow == n, "{s} {n}");
+                assert_eq!(normalizes_to_start(s, &n), slow.starts_with(&n), "{s} {n}");
+            }
+        }
+    }
+
+    #[test]
     fn unofficial_reaches_clients_through_meta() {
         let mut index = Index::parse(bundled().as_bytes()).unwrap();
         let app = &mut index.apps[0];
@@ -1158,11 +1289,104 @@ mod tests {
         (index, json)
     }
 
-    fn sync_from(paths: &Paths, url: &str, current: &Index) -> Result<SyncOutcome> {
+    /// Syncs [`DEFAULT_URL`], served by the test server at `served`.
+    fn sync_from(paths: &Paths, served: &str, current: &Index) -> Result<SyncOutcome> {
         let client = net::tests::test_client();
-        sync_with(paths, url, current, &|url, etag| {
+        sync_with(paths, DEFAULT_URL, current, &|url, etag| {
+            let url = if url == DEFAULT_URL {
+                served
+            } else {
+                served.trim_end_matches(".gz")
+            };
             net::get_if_changed_with(&client, url, etag)
         })
+    }
+
+    const OWN: &str = "https://example.org/index.json";
+
+    fn sync_offline(paths: &Paths, url: &str, index: &Index, etag: &str) -> (Result<SyncOutcome>, Option<String>) {
+        let sent = std::cell::RefCell::new(None);
+        let outcome = sync_with(paths, url, &load(paths, url), &|_, tag| {
+            *sent.borrow_mut() = tag.map(str::to_owned);
+            Ok(net::Fetched::Body {
+                bytes: serde_json::to_vec(index).unwrap(),
+                etag: Some(etag.into()),
+            })
+        });
+        (outcome, sent.into_inner())
+    }
+
+    fn dated(generated_at: &str) -> Index {
+        let mut index = Index::parse(bundled().as_bytes()).unwrap();
+        index.apps.truncate(1);
+        index.generated_at = generated_at.into();
+        index
+    }
+
+    fn accepted(outcome: Result<SyncOutcome>, index: &Index) -> bool {
+        matches!(outcome, Ok(SyncOutcome::Updated(ref i)) if i == index)
+    }
+
+    fn rejected_as_older(outcome: Result<SyncOutcome>) -> bool {
+        outcome.is_err_and(|e| e.to_string().contains("older than the registry"))
+    }
+
+    #[test]
+    fn another_registry_is_used_though_its_index_is_older_than_the_snapshot() {
+        let dir = crate::archive::tests::temp_dir("registry-own");
+        let paths = Paths::under(dir.clone());
+        let snapshot = Index::parse(bundled().as_bytes()).unwrap();
+        let own = dated("2000-01-02T00:00:00Z");
+
+        let (outcome, sent) = sync_offline(&paths, OWN, &own, "own");
+        assert!(accepted(outcome, &own));
+        assert_eq!(sent, None);
+        assert_eq!(load(&paths, OWN), own);
+        assert_eq!(load(&paths, DEFAULT_URL), snapshot);
+
+        let (outcome, sent) = sync_offline(&paths, OWN, &dated("2000-01-01T00:00:00Z"), "old");
+        assert!(rejected_as_older(outcome));
+        assert_eq!(sent.as_deref(), Some("own"));
+
+        std::fs::write(cache_file(&paths, OWN), "damaged").unwrap();
+        assert_eq!(load(&paths, OWN), snapshot);
+        let older = dated("2000-01-01T00:00:00Z");
+        assert!(rejected_as_older(sync_offline(&paths, OWN, &older, "old").0));
+        let (outcome, sent) = sync_offline(&paths, OWN, &own, "own");
+        assert!(accepted(outcome, &own));
+        assert_eq!(sent, None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_older_official_index_is_refused_after_using_another_registry() {
+        let dir = crate::archive::tests::temp_dir("registry-rollback");
+        let paths = Paths::under(dir.clone());
+        let newest = dated("2999-01-01T00:00:00Z");
+        assert!(accepted(sync_offline(&paths, DEFAULT_URL, &newest, "a").0, &newest));
+        let own = dated("2000-01-01T00:00:00Z");
+        assert!(accepted(sync_offline(&paths, OWN, &own, "b").0, &own));
+        let older = dated("2998-01-01T00:00:00Z");
+        for url in [DEFAULT_URL, LEGACY_URL, &DEFAULT_URL.replace("github", "GitHub")] {
+            assert!(rejected_as_older(sync_offline(&paths, url, &older, "c").0), "{url}");
+            assert_eq!(load(&paths, url), newest);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_older_index_is_refused_when_the_record_lags_behind_the_cache() {
+        let dir = crate::archive::tests::temp_dir("registry-lag");
+        let paths = Paths::under(dir.clone());
+        for url in [DEFAULT_URL, OWN] {
+            let first = dated("2997-01-01T00:00:00Z");
+            assert!(accepted(sync_offline(&paths, url, &first, "a").0, &first));
+            let newest = serde_json::to_vec(&dated("2999-01-01T00:00:00Z")).unwrap();
+            std::fs::write(cache_file(&paths, url), newest).unwrap();
+            let older = dated("2998-01-01T00:00:00Z");
+            assert!(rejected_as_older(sync_offline(&paths, url, &older, "b").0), "{url}");
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1181,7 +1405,7 @@ mod tests {
         };
         assert_eq!(got, index);
         // The cache holds plain JSON, as load() expects.
-        assert_eq!(std::fs::read(cache_file(&paths)).unwrap(), json);
+        assert_eq!(std::fs::read(cache_file(&paths, DEFAULT_URL)).unwrap(), json);
         assert!(matches!(sync_from(&paths, &url, &got).unwrap(), SyncOutcome::Unchanged));
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("get /file.json.gz "), "{}", requests[0]);
@@ -1218,6 +1442,56 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_cache_is_downloaded_again() {
+        for damaged in ["{\"generated_at\": \"2999", "", "not json"] {
+            let dir = crate::archive::tests::temp_dir("registry-damaged");
+            let paths = Paths::under(dir.clone());
+            let (index, json) = newer();
+            let (url, server) = net::tests::serve(vec![
+                respond("200 OK", "\"e1\"", json.clone()),
+                respond("200 OK", "\"e1\"", json),
+                respond("304 Not Modified", "\"e1\"", Vec::new()),
+            ]);
+            sync_from(&paths, &url, &load(&paths, DEFAULT_URL)).unwrap();
+            std::fs::write(cache_file(&paths, DEFAULT_URL), damaged).unwrap();
+            let outcome = sync_from(&paths, &url, &load(&paths, DEFAULT_URL)).unwrap();
+            assert!(
+                matches!(outcome, SyncOutcome::Updated(ref i) if *i == index),
+                "{damaged}"
+            );
+            assert_eq!(load(&paths, DEFAULT_URL), index);
+            let outcome = sync_from(&paths, &url, &index).unwrap();
+            assert!(matches!(outcome, SyncOutcome::Unchanged));
+            let requests = server.join().unwrap();
+            assert!(!requests[1].contains("if-none-match"), "{}", requests[1]);
+            assert!(requests[2].contains("if-none-match: \"e1\"\r\n"), "{}", requests[2]);
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn an_etag_is_sent_only_for_an_index_not_newer_than_the_one_in_use() {
+        let current = Index::parse(bundled().as_bytes()).unwrap();
+        let recorded = |generated_at: &str| format!("\"e1\"\n{generated_at}");
+        for (record, sent) in [
+            (recorded("2000-01-01T00:00:00Z"), true),
+            (recorded(&current.generated_at), true),
+            (recorded("2999-01-01T00:00:00Z"), false),
+            ("\"e1\"".into(), false),
+        ] {
+            let dir = crate::archive::tests::temp_dir("registry-synced");
+            let paths = Paths::under(dir.clone());
+            receipts::write_atomic(&synced_file(&paths, DEFAULT_URL), record.as_bytes()).unwrap();
+            let (url, server) = net::tests::serve(vec![respond("304 Not Modified", "\"e1\"", Vec::new())]);
+            let outcome = sync_from(&paths, &url, &current).unwrap();
+            assert!(matches!(outcome, SyncOutcome::Unchanged));
+            let requests = server.join().unwrap();
+            assert_eq!(requests[0].contains("if-none-match: \"e1\"\r\n"), sent, "{record}");
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
     fn gunzip_is_capped() {
         let json = br#"{"schema": 1}"#;
         assert_eq!(&*gunzip(json, 4).unwrap(), json, "plain JSON passes through");
@@ -1235,24 +1509,24 @@ mod tests {
         let paths = Paths::under(dir.clone());
         std::fs::create_dir_all(&paths.cache).unwrap();
         let bundled = Index::parse(bundled().as_bytes()).unwrap();
-        assert_eq!(load(&paths), bundled, "no cache");
+        assert_eq!(load(&paths, DEFAULT_URL), bundled, "no cache");
         let cached = |generated_at: &str| {
             let mut i = bundled.clone();
             i.generated_at = generated_at.into();
             i.apps.truncate(1);
-            std::fs::write(cache_file(&paths), serde_json::to_vec(&i).unwrap()).unwrap();
+            std::fs::write(cache_file(&paths, DEFAULT_URL), serde_json::to_vec(&i).unwrap()).unwrap();
             i
         };
         let newer = cached("2999-01-01T00:00:00Z");
-        assert_eq!(load(&paths), newer);
+        assert_eq!(load(&paths, DEFAULT_URL), newer);
         cached("2000-01-01T00:00:00Z");
-        assert_eq!(load(&paths), bundled, "older than the snapshot");
+        assert_eq!(load(&paths, DEFAULT_URL), bundled, "older than the snapshot");
         let mut invalid = serde_json::to_value(&newer).unwrap();
         invalid["schema"] = 99.into();
-        std::fs::write(cache_file(&paths), invalid.to_string()).unwrap();
-        assert_eq!(load(&paths), bundled, "newer but invalid");
-        std::fs::write(cache_file(&paths), "{\"generated_at\": \"2999").unwrap();
-        assert_eq!(load(&paths), bundled, "truncated");
+        std::fs::write(cache_file(&paths, DEFAULT_URL), invalid.to_string()).unwrap();
+        assert_eq!(load(&paths, DEFAULT_URL), bundled, "newer but invalid");
+        std::fs::write(cache_file(&paths, DEFAULT_URL), "{\"generated_at\": \"2999").unwrap();
+        assert_eq!(load(&paths, DEFAULT_URL), bundled, "truncated");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

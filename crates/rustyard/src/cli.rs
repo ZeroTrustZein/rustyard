@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use rustyard_core::config::Config;
 use rustyard_core::features::{CATEGORIES, Feature, Source};
-use rustyard_core::install::{self, Host, Installed, Progress};
+use rustyard_core::install::{self, Action, Host, Installed, Plan, Progress};
 use rustyard_core::manifest::{Kind, Relation};
 use rustyard_core::paths::Paths;
 use rustyard_core::pkgmgr::{Manager, Task};
@@ -13,6 +13,7 @@ use rustyard_core::wording::{self, and_list};
 use rustyard_core::{Result, api, bail, oxidize, pathenv, replace, search, self_install, self_update, version};
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
+use std::sync::Mutex;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "https://github.com/rustyardorg/rustyard";
@@ -322,7 +323,7 @@ impl Ctx {
     pub(crate) fn with_paths(paths: Paths) -> Result<Ctx> {
         let (config, notice) = Config::load_noting(&paths);
         let host = Host::detect().ok_or_else(|| rustyard_core::Error::new("unsupported operating system"))?;
-        let index = registry::load(&paths);
+        let index = registry::load(&paths, &config.registry_url);
         Ok(Ctx {
             paths,
             config,
@@ -465,8 +466,90 @@ fn progress(p: Progress) {
         Progress::Install => eprintln!("  installing"),
         Progress::Run(cmd) => eprintln!("  running: {cmd}"),
         // The command shares the terminal and prints there itself.
-        Progress::Output(_) => {}
+        Progress::Output(_) | Progress::Failed(_) => {}
     }
+}
+
+/// One line of progress for downloads that run at the same time. Silent while
+/// an app is put in place, so that the two never mix in the terminal.
+struct Meter {
+    done: Vec<u64>,
+    /// 0 when a size is not known.
+    total: u64,
+    drawn: Option<u64>,
+    held: bool,
+}
+
+impl Meter {
+    fn new(plans: &[&Plan]) -> Meter {
+        let sizes: Option<Vec<u64>> = plans
+            .iter()
+            .filter_map(|p| match p.action {
+                Action::Download { size, .. } => Some((size > 0).then_some(size)),
+                Action::Package { .. } => None,
+            })
+            .collect();
+        Meter {
+            done: vec![0; plans.len()],
+            total: sizes.map_or(0, |s| s.iter().sum()),
+            drawn: None,
+            held: false,
+        }
+    }
+
+    fn moved(&mut self, i: usize, done: u64, out: &mut dyn Write) {
+        self.done[i] = done;
+        let sum: u64 = self.done.iter().sum();
+        let small = |drawn: u64| sum == drawn || (sum.abs_diff(drawn) < 512 * 1024 && sum != self.total);
+        if self.held || self.drawn.is_some_and(small) {
+            return;
+        }
+        self.drawn = Some(sum);
+        let mb = sum as f64 / 1e6;
+        let _ = match self.total {
+            0 => write!(out, "\r  downloading {mb:>5.1} MB"),
+            total => write!(out, "\r  downloading {mb:>5.1} / {:.1} MB", total as f64 / 1e6),
+        };
+    }
+
+    fn hold(&mut self, out: &mut dyn Write) {
+        self.held = true;
+        if self.drawn.take().is_some() {
+            let _ = writeln!(out);
+        }
+    }
+}
+
+/// Downloads the approved updates together and installs them one by one.
+fn update_each(ctx: &Ctx, jobs: &[(Plan, &registry::App)], failed: &mut Failed) {
+    let plans: Vec<&Plan> = jobs.iter().map(|(p, _)| p).collect();
+    let meter = Mutex::new(Meter::new(&plans));
+    let meter = || meter.lock().unwrap_or_else(|e| e.into_inner());
+    let report = |i| {
+        move |p| {
+            if let Progress::Download { done, .. } = p {
+                meter().moved(i, done, &mut std::io::stderr());
+            }
+        }
+    };
+    install::fetch_ahead(&plans, &ctx.paths, report, |i, download| {
+        let (plan, app) = &jobs[i];
+        meter().hold(&mut std::io::stderr());
+        let done = download.and_then(|d| {
+            if jobs.len() > 1 {
+                println!("{}", version::titled(&plan.name, &plan.version));
+            }
+            install::complete(plan, app, &ctx.host, &ctx.paths, d, true, &mut |p| match p {
+                Progress::Verify => eprintln!("  verifying checksum"),
+                p => progress(p),
+            })
+        });
+        match done {
+            Ok(done) => say_installed(ctx, plan, done, false, "Update"),
+            Err(e) => failed.add(&plan.name, &e),
+        }
+        meter().held = false;
+    });
 }
 
 /// The newer Rustyard this copy can get now.
@@ -518,6 +601,16 @@ fn install_one(ctx: &Ctx, id: &str, yes: bool, verb: &str) -> Result<bool> {
     let app = ctx.app(id)?;
     let installed = receipts::load(&ctx.paths, app.id());
     let plan = install::plan_for(app, &ctx.host, &ctx.config, installed.as_ref(), &ctx.index.blocked)?;
+    if !approve(app, &plan, yes, verb)? {
+        return Ok(false);
+    }
+    let done = install::execute(&plan, app, &ctx.host, &ctx.paths, true, &mut progress)?;
+    say_installed(ctx, &plan, done, installed.is_none(), verb);
+    Ok(true)
+}
+
+/// Says what `plan` does and asks whether to go on.
+fn approve(app: &registry::App, plan: &Plan, yes: bool, verb: &str) -> Result<bool> {
     println!("{}", version::titled(&app.manifest.name, &plan.version));
     println!("  {}", plan.summary());
     if let Some(cmd) = plan.command() {
@@ -546,12 +639,13 @@ fn install_one(ctx: &Ctx, id: &str, yes: bool, verb: &str) -> Result<bool> {
     } else {
         format!("{verb} {}?", app.manifest.name)
     };
-    if !confirm(&question, yes)? {
-        return Ok(false);
-    }
-    let Installed { receipt: r, note } = install::execute(&plan, app, &ctx.host, &ctx.paths, true, &mut progress)?;
+    confirm(&question, yes)
+}
+
+fn say_installed(ctx: &Ctx, plan: &Plan, done: Installed, new: bool, verb: &str) {
+    let Installed { receipt: r, note } = done;
     warn_of(note);
-    let first = installed.is_none() && !matches!(r.method, Method::Assisted { .. });
+    let first = new && !matches!(r.method, Method::Assisted { .. });
     if let Method::Package { manager, .. } = &r.method {
         if plan.adopts() {
             println!(
@@ -566,7 +660,7 @@ fn install_one(ctx: &Ctx, id: &str, yes: bool, verb: &str) -> Result<bool> {
         if first {
             ask_for_a_star(ctx);
         }
-        return Ok(true);
+        return;
     }
     println!(
         "{} {} {}.",
@@ -601,7 +695,6 @@ fn install_one(ctx: &Ctx, id: &str, yes: bool, verb: &str) -> Result<bool> {
     if first {
         ask_for_a_star(ctx);
     }
-    Ok(true)
 }
 
 /// Prints an install's note. The install worked; only the old names are behind.
@@ -983,6 +1076,7 @@ pub fn run(cmd: Command) -> Result<()> {
             ctx.sync(true);
             let installed = receipts::load_all(&ctx.paths);
             let mut failed = Failed::default();
+            let mut ready = Vec::new();
             for u in install::updates(&ctx.index, &installed) {
                 if !ctx.config.auto_update.contains(&u.id) {
                     continue;
@@ -990,15 +1084,7 @@ pub fn run(cmd: Command) -> Result<()> {
                 let Some(app) = ctx.index.app(&u.id) else { continue };
                 let receipt = installed.iter().find(|r| r.id == u.id);
                 match install::plan_for(app, &ctx.host, &ctx.config, receipt, &ctx.index.blocked) {
-                    Ok(plan) if install::unattended(&plan) => {
-                        match install::execute(&plan, app, &ctx.host, &ctx.paths, false, &mut |_| {}) {
-                            Ok(Installed { receipt: r, note }) => {
-                                println!("{} updated to {}.", r.name, version::display(&r.version));
-                                warn_of(note);
-                            }
-                            Err(e) => failed.add(&u.name, &e),
-                        }
-                    }
+                    Ok(plan) if install::unattended(&plan) => ready.push((plan, app)),
                     Ok(_) => println!(
                         "{} {} needs your approval: run `rustyard update {}`.",
                         u.name,
@@ -1008,6 +1094,24 @@ pub fn run(cmd: Command) -> Result<()> {
                     Err(e) => failed.add(&u.name, &e),
                 }
             }
+            let plans: Vec<&Plan> = ready.iter().map(|(p, _)| p).collect();
+            install::fetch_ahead(
+                &plans,
+                &ctx.paths,
+                |_| |_| {},
+                |i, download| {
+                    let (plan, app) = &ready[i];
+                    let done = download
+                        .and_then(|d| install::complete(plan, app, &ctx.host, &ctx.paths, d, false, &mut |_| {}));
+                    match done {
+                        Ok(Installed { receipt: r, note }) => {
+                            println!("{} updated to {}.", r.name, version::display(&r.version));
+                            warn_of(note);
+                        }
+                        Err(e) => failed.add(&plan.name, &e),
+                    }
+                },
+            );
             if ctx.config.auto_update.contains(self_update::ID) && self_update::available(&ctx.index, VERSION).is_some()
             {
                 update_self(&ctx, true, true)?;
@@ -1064,11 +1168,18 @@ pub fn run(cmd: Command) -> Result<()> {
                 println!("Nothing to update.");
             }
             let mut failed = Failed::default();
-            for u in selected {
-                if let Err(e) = install_one(&ctx, &u.id, yes, "Update") {
-                    failed.add(&u.name, &e);
+            let mut approved = Vec::new();
+            for u in &selected {
+                let app = ctx.app(&u.id)?;
+                let receipt = installed.iter().find(|r| r.id == u.id);
+                let plan = install::plan_for(app, &ctx.host, &ctx.config, receipt, &ctx.index.blocked);
+                match plan.and_then(|p| Ok(approve(app, &p, yes, "Update")?.then_some(p))) {
+                    Ok(Some(plan)) => approved.push((plan, app)),
+                    Ok(None) => {}
+                    Err(e) => failed.add(&u.name, &e),
                 }
             }
+            update_each(&ctx, &approved, &mut failed);
             failed.check()?;
         }
         Command::Uninstall { app, yes } => {
@@ -1448,6 +1559,42 @@ fn parse_license(s: &str) -> std::result::Result<LicenseFamily, String> {
 pub(crate) mod tests {
     use super::*;
     use rustyard_core::registry::bundled;
+
+    #[test]
+    fn downloads_that_run_together_share_one_line_that_ends_before_an_install() {
+        let plan = |size| Plan {
+            id: "tool".into(),
+            name: "Tool".into(),
+            version: "v1".into(),
+            action: Action::Download {
+                url: String::new(),
+                file_name: String::new(),
+                size,
+                format: rustyard_core::assets::Format::Zip,
+                check: install::Check::default(),
+            },
+            verification: receipts::Verification::GithubDigest,
+            notes: Vec::new(),
+            elevated: false,
+        };
+        let (a, b) = (plan(2_000_000), plan(1_000_000));
+        let mut m = Meter::new(&[&a, &b]);
+        let mut out = Vec::new();
+        m.moved(0, 0, &mut out);
+        m.moved(0, 1000, &mut out);
+        m.moved(1, 1_000_000, &mut out);
+        m.hold(&mut out);
+        m.moved(0, 1_900_000, &mut out);
+        m.hold(&mut out);
+        m.held = false;
+        m.moved(0, 2_000_000, &mut out);
+        m.moved(0, 2_000_000, &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "\r  downloading   0.0 / 3.0 MB\r  downloading   1.0 / 3.0 MB\n\r  downloading   3.0 / 3.0 MB"
+        );
+        assert_eq!(Meter::new(&[&a, &plan(0)]).total, 0);
+    }
 
     /// `install::remove` runs no uninstaller for `Method::Assisted`.
     #[test]

@@ -391,6 +391,62 @@ fn an_unattended_update_leaves_a_package_managers_app_to_the_user() {
     assert_eq!(home.read("receipts/eza.toml"), before);
 }
 
+/// Two downloads that fail, around an app Cargo updates: everything is
+/// described before anything runs, and each failure is its own app's.
+#[test]
+fn updates_are_described_first_and_then_run_in_order() {
+    let home = Home::new("update-order", "cargo");
+    let download = |id: &str| {
+        let assets: Vec<Value> = ["x86_64", "aarch64"]
+            .iter()
+            .flat_map(|arch| {
+                ["apple-darwin", "unknown-linux-musl", "pc-windows-msvc"].map(|os| {
+                    let name = format!("{id}-{arch}-{os}.tar.gz");
+                    json!({ "name": name, "url": format!("https://offline.invalid/{name}"), "size": 1000,
+                            "digest": format!("sha256:{}", "a".repeat(64)) })
+                })
+            })
+            .collect();
+        json!({
+            "manifest": { "name": id, "id": id, "repository": format!("https://github.com/a/{id}") },
+            "meta": { "rust_percent": 100, "latest_version": "v2.0.0", "assets": assets },
+        })
+    };
+    let mut index: Value = serde_json::from_str(&registry_with_a_cargo_package()).unwrap();
+    let apps = index["apps"].as_array_mut().unwrap();
+    apps.insert(0, download("bat"));
+    apps.push(download("fd"));
+    std::fs::create_dir_all(home.0.join("cache")).unwrap();
+    home.write("cache/index.json", &index.to_string());
+    home.write("receipts/eza.toml", &receipt("eza", "cargo"));
+    for id in ["bat", "fd"] {
+        let managed = receipt(id, "cargo").split("[method]").next().unwrap().to_string();
+        home.write(
+            &format!("receipts/{id}.toml"),
+            &format!("{managed}[method]\ntype = \"managed\"\nformat = \"targz\"\n"),
+        );
+    }
+
+    // A file where the downloads go, so that they fail before they connect.
+    home.write("staging", "");
+
+    let out = home.run(&["update", "--all", "--yes"]);
+
+    let case = said(&out);
+    assert_eq!(out.status.code(), Some(1), "{case}");
+    assert_eq!(home.calls(), ["install --locked eza", "install --list"], "{case}");
+    let lines = stdout(&out);
+    let titles: Vec<&str> = lines
+        .lines()
+        .filter(|l| ["bat 2", "eza 99", "fd 2"].iter().any(|t| l.starts_with(t)))
+        .collect();
+    assert_eq!(titles, ["bat 2.0.0", "eza 99.0.0", "fd 2.0.0", "eza 99.0.0"], "{case}");
+    let errors = stderr(&out);
+    let at = |s: &str| errors.find(s).unwrap_or_else(|| panic!("no {s:?} in {case}"));
+    assert!(at("bat: ") < at("running: ") && at("running: ") < at("fd: "), "{case}");
+    assert!(errors.contains("error: 2 app(s) could not be updated"), "{case}");
+}
+
 /// Homebrew is not on PATH, so bat and fd cannot be updated. eza can, in
 /// between, unless nobody is there to approve it.
 #[test]
